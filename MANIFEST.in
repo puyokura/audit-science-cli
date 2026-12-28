@@ -1,0 +1,5 @@
+include README.md
+include SKILL.md
+include SPEC.md
+include LICENSE
+recursive-include tests *.py *.json *.md *.bib

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Sequence
 from typing import Any, NoReturn
 
-from . import config, db
+from . import __version__, config, db
 from .checker import IndexNotReadyError, check_identifiers, freshness_fields
+from .db import IndexSchemaError, SchemaVersionError
 from .details import get_finding_detail
 from .models import IdentifierInput
 from .normalize import (
@@ -22,6 +24,8 @@ from .normalize import (
 )
 from .rate_limit import RateLimitedError
 from .rpc import (
+    InvalidBaseUrlError,
+    ResponseTooLargeError,
     RpcClient,
     RpcError,
     RpcHttpError,
@@ -29,7 +33,12 @@ from .rpc import (
     SchemaChangedError,
 )
 from .searcher import search_findings
-from .sync import SyncCountDropError, sync_index
+from .sync import SyncCountDropError, SyncIncompleteError, sync_index
+
+MIN_FINDING_ID = 1
+MAX_FINDING_ID = 2**63 - 1
+MIN_SEARCH_YEAR = 1800
+MAX_SEARCH_YEAR = 2200
 
 
 class CliUsageError(Exception):
@@ -78,7 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="audit-science",
         description="Local audit.science public findings snapshot CLI",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Print version information as JSON and exit",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=False)
 
     sync_parser = subparsers.add_parser(
         "sync-index", help="Fetch the public findings list and build the local index"
@@ -147,6 +161,8 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
 
 def _collect_check_inputs(args: argparse.Namespace) -> list[IdentifierInput]:
+    if not args.doi and not args.pmcid and not args.file:
+        raise CliUsageError("No identifiers or files were provided.")
     inputs: list[IdentifierInput] = []
     for doi_raw in args.doi:
         raw = str(doi_raw)
@@ -171,8 +187,6 @@ def _collect_check_inputs(args: argparse.Namespace) -> list[IdentifierInput]:
     for file_path in args.file:
         text, source_name = read_input_text(str(file_path))
         inputs.extend(extract_identifiers(text, source_name))
-    if not inputs:
-        raise CliUsageError("No identifiers or files were provided.")
     return inputs
 
 
@@ -193,6 +207,10 @@ def _cmd_search(args: argparse.Namespace) -> int:
     limit = int(args.limit)
     if limit < 1:
         raise CliUsageError("--limit must be at least 1")
+    if args.year is not None:
+        year = int(args.year)
+        if year < MIN_SEARCH_YEAR or year > MAX_SEARCH_YEAR:
+            raise CliUsageError(f"--year must be between {MIN_SEARCH_YEAR} and {MAX_SEARCH_YEAR}")
     conn = db.open_db(create=False)
     if conn is None:
         raise IndexNotReadyError("Local index has not been synced yet.")
@@ -214,6 +232,9 @@ def _cmd_search(args: argparse.Namespace) -> int:
 
 
 def _cmd_get(args: argparse.Namespace) -> int:
+    finding_id = int(args.finding_id)
+    if finding_id < MIN_FINDING_ID or finding_id > MAX_FINDING_ID:
+        raise CliUsageError(f"finding_id must be between {MIN_FINDING_ID} and {MAX_FINDING_ID}")
     max_chars = int(args.max_chars)
     if max_chars < 1:
         raise CliUsageError("--max-chars must be at least 1")
@@ -223,7 +244,7 @@ def _cmd_get(args: argparse.Namespace) -> int:
     try:
         payload = get_finding_detail(
             conn,
-            int(args.finding_id),
+            finding_id,
             include_script=bool(args.include_script),
             include_evidence=bool(args.include_evidence),
             max_chars=max_chars,
@@ -301,6 +322,20 @@ def _handle_exception(exc: Exception) -> int:
             hint="Provide a readable UTF-8 text file.",
         )
         return 2
+    if isinstance(exc, SchemaVersionError):
+        _emit_error(
+            "schema_version_mismatch",
+            str(exc),
+            hint="Run 'audit-science sync-index' to rebuild the local index.",
+        )
+        return 1
+    if isinstance(exc, IndexSchemaError):
+        _emit_error(
+            "invalid_index",
+            str(exc),
+            hint="Run 'audit-science sync-index' to rebuild the local index.",
+        )
+        return 1
     if isinstance(exc, db.ForeignDatabaseError):
         _emit_error(
             "foreign_database",
@@ -322,6 +357,32 @@ def _handle_exception(exc: Exception) -> int:
         payload["fetched_count"] = exc.fetched_count
         _emit(payload)
         return 1
+    if isinstance(exc, SyncIncompleteError):
+        details: dict[str, Any] = {}
+        for attr in ("expected_count", "fetched_count"):
+            if hasattr(exc, attr):
+                details[attr] = getattr(exc, attr)
+        _emit_error(
+            "sync_incomplete",
+            str(exc),
+            hint="Retry later or inspect the upstream response.",
+            details=details,
+        )
+        return 1
+    if isinstance(exc, InvalidBaseUrlError):
+        _emit_error(
+            "invalid_base_url",
+            str(exc),
+            hint="Set AUDIT_SCIENCE_BASE_URL to a valid HTTP(S) URL.",
+        )
+        return 1
+    if isinstance(exc, ResponseTooLargeError):
+        _emit_error(
+            "response_too_large",
+            str(exc),
+            hint="Retry later or narrow the upstream request.",
+        )
+        return 1
     if isinstance(exc, SchemaChangedError):
         _emit_error(
             "schema_changed",
@@ -331,11 +392,14 @@ def _handle_exception(exc: Exception) -> int:
         )
         return 1
     if isinstance(exc, RateLimitedError):
+        retry_after = float(exc.retry_after)
         _emit_error(
             "rate_limited",
             str(exc),
             hint="Wait until the circuit breaker window expires before retrying.",
-            details={"retry_after_sec": round(exc.retry_after, 3)},
+            details={
+                "retry_after_sec": round(retry_after, 3) if math.isfinite(retry_after) else None
+            },
         )
         return 1
     if isinstance(exc, RpcHttpError):
@@ -373,9 +437,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
-    except CliUsageError as exc:
-        return _handle_exception(exc)
-    try:
+        if args.version:
+            _emit({"ok": True, "version": __version__})
+            return 0
+        if args.command is None:
+            raise CliUsageError("A subcommand is required.")
         command = str(args.command)
         if command == "sync-index":
             return _cmd_sync(args)
@@ -388,6 +454,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if command == "status":
             return _cmd_status()
         raise CliUsageError(f"Unknown command: {command}")
+    except KeyboardInterrupt as exc:
+        _emit_error(
+            "interrupted",
+            str(exc) or "Interrupted by user.",
+            hint="Re-run the command to retry.",
+            details={},
+        )
+        return 1
     except Exception as exc:
         return _handle_exception(exc)
 

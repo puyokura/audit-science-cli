@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from audit_science import cli, config
+from audit_science import __version__, cli, config
 
 
 def _assert_single_json_line(text: str) -> dict[str, Any]:
@@ -175,4 +175,85 @@ def test_check_reads_stdin_with_dash(
     hit = payload["hits"][0]
     assert hit["identifier"] == "PMC1234567"
     assert hit["locations"] == [{"file": "<stdin>", "line": 1, "raw": "PMC1234567"}]
+    assert captured.err == ""
+
+
+def test_check_file_without_identifiers_returns_empty_success(
+    synced_index: Path,
+    tmp_path: Path,
+    audit_server: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    input_file = tmp_path / "no_ids.txt"
+    input_file.write_text(
+        "References are still being drafted.\nNo DOI or PMCID here yet.\n",
+        encoding="utf-8",
+    )
+    before = len(audit_server.requests)
+
+    assert cli.main(["check", "--file", str(input_file)]) == 0
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["ok"] is True
+    assert payload["summary"]["total_checked"] == 0
+    assert payload["hits"] == []
+    assert payload["attention"] == []
+    assert captured.err == ""
+    assert len(audit_server.requests) == before
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["get", "0"],
+        ["get", "-1"],
+        ["get", "18446744073709551616"],
+        ["get", "9223372036854775808"],
+        ["search", "--year", "1799"],
+        ["search", "--year", "2201"],
+    ],
+)
+def test_out_of_range_arguments_fail_before_upstream(
+    argv: list[str],
+    db_env: Path,
+    audit_server: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", audit_server.base_url)
+    assert cli.main(argv) == 2
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["ok"] is False
+    assert payload["error"] == "invalid_arguments"
+    assert captured.err == ""
+    assert audit_server.requests == []
+    assert not db_env.exists()
+
+
+def test_version_flag_outputs_json(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["--version"]) == 0
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload == {"ok": True, "version": __version__}
+    assert captured.err == ""
+
+
+def test_keyboard_interrupt_returns_single_json(
+    db_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def _raise_interrupt(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "sync_index", _raise_interrupt)
+    assert cli.main(["sync-index"]) == 1
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["ok"] is False
+    assert payload["error"] == "interrupted"
+    assert isinstance(payload["message"], str) and payload["message"]
+    assert payload["hint"]
+    assert payload["details"] == {}
     assert captured.err == ""
