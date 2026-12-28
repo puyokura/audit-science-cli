@@ -11,6 +11,23 @@ from . import config, db
 from .rate_limit import RateLimitedError
 from .rpc import RpcClient, RpcHttpError, RpcNetworkError
 
+_FIXED_METADATA_KEYS = frozenset(
+    {
+        "ok",
+        "status",
+        "safety_note",
+        "untrusted_external_data",
+        "finding_id",
+        "source",
+        "fetched_at",
+        "stale",
+        "stale_reason",
+        "verification_sha256",
+        "truncated",
+        "truncated_fields",
+    }
+)
+
 
 def _truncate(value: str | None, max_chars: int) -> tuple[str | None, bool]:
     if value is None:
@@ -18,6 +35,32 @@ def _truncate(value: str | None, max_chars: int) -> tuple[str | None, bool]:
     if len(value) > max_chars:
         return value[:max_chars], True
     return value, False
+
+
+def _truncate_strings(
+    value: Any,
+    max_chars: int,
+    path: str,
+    truncated_fields: list[str],
+) -> Any:
+    if isinstance(value, str):
+        if len(value) > max_chars:
+            truncated_fields.append(path)
+            return value[:max_chars]
+        return value
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            child_path = f"{path}.{key_text}" if path else key_text
+            result[key_text] = _truncate_strings(item, max_chars, child_path, truncated_fields)
+        return result
+    if isinstance(value, list):
+        return [
+            _truncate_strings(item, max_chars, f"{path}[{index}]", truncated_fields)
+            for index, item in enumerate(value)
+        ]
+    return value
 
 
 def _evidence_to_text(value: Any) -> str | None:
@@ -92,8 +135,30 @@ def _build_payload(
     if stale and stale_reason is not None:
         payload["stale_reason"] = stale_reason
 
-    truncated = False
+    reserved_keys = frozenset(payload) | {
+        "stale_reason",
+        "verification_script",
+        "verification_output",
+        "evidence_json",
+        "truncated",
+        "truncated_fields",
+    }
+    for key, value in raw_data.items():
+        if key not in reserved_keys:
+            payload[key] = value
+
     truncated_fields: list[str] = []
+    excluded_keys = _FIXED_METADATA_KEYS | {
+        "verification_script",
+        "verification_output",
+        "evidence_json",
+    }
+    for key in list(payload):
+        if key in excluded_keys:
+            continue
+        payload[key] = _truncate_strings(payload[key], max_chars, key, truncated_fields)
+
+    truncated = bool(truncated_fields)
     if include_script:
         script_value, script_truncated = _truncate(verification_script, max_chars)
         output_value, output_truncated = _truncate(verification_output, max_chars)
@@ -239,13 +304,14 @@ def get_finding_detail(
     try:
         data = rpc_client.get_finding(finding_id)
     except (RateLimitedError, RpcNetworkError, RpcHttpError) as exc:
-        if cache_row is not None:
-            if isinstance(exc, RateLimitedError):
-                reason = f"rate_limited (retry_after={exc.retry_after:.1f}s)"
-            elif isinstance(exc, RpcHttpError):
-                reason = f"upstream_http_error ({exc.status_code})"
-            else:
-                reason = f"network_error ({exc.message})"
+        reason: str | None = None
+        if isinstance(exc, RateLimitedError):
+            reason = f"rate_limited (retry_after={exc.retry_after:.1f}s)"
+        elif isinstance(exc, RpcNetworkError):
+            reason = f"network_error ({exc.message})"
+        elif isinstance(exc, RpcHttpError) and 500 <= exc.status_code <= 599:
+            reason = f"upstream_http_error ({exc.status_code})"
+        if reason is not None and cache_row is not None:
             cached = _build_from_cache(
                 cache_row,
                 finding_id=finding_id,
