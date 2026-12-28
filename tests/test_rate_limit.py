@@ -17,6 +17,7 @@ from conftest import SRC_DIR, ScriptedServer
 
 from audit_science import config, db
 from audit_science.rate_limit import RateLimitedError, record_circuit_open, reserve_slot
+from audit_science.rpc import RpcClient
 
 
 def test_reserve_slot_spaces_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -311,3 +312,43 @@ def test_multi_process_slow_requests_never_overlap(
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_multi_thread_slow_requests_never_overlap(tmp_path: Path) -> None:
+    server = _SlowServer()
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    db_path = tmp_path / "index.db"
+    init_conn = db.open_db(db_path)
+    assert init_conn is not None
+    init_conn.close()
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        conn = db.open_db(db_path)
+        assert conn is not None
+        try:
+            stats = RpcClient(conn, base_url=server.base_url).get_stats_overview()
+            assert stats.total_papers == 10
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            conn.close()
+
+    try:
+        threads = [threading.Thread(target=worker) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+        assert server.max_active == 1
+        times = sorted(server.start_times)
+        assert len(times) == 3
+        assert times[1] - times[0] >= 0.95
+        assert times[2] - times[1] >= 0.95
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=5)
