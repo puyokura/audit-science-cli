@@ -183,7 +183,7 @@ def tombstoned_index(
     assert conn is not None
     try:
         client = RpcClient(conn, base_url=audit_server.base_url)
-        sync_index(conn, client=client, progress=lambda message: None)
+        sync_index(conn, client=client, force=True, progress=lambda message: None)
     finally:
         conn.close()
     return synced_index

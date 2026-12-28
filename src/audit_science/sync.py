@@ -24,6 +24,18 @@ class SyncCountDropError(Exception):
         )
 
 
+class SyncIncompleteError(Exception):
+    """Raised when the fetched unique count falls short of the expected upstream count."""
+
+    def __init__(self, expected_count: int, fetched_count: int) -> None:
+        self.expected_count = expected_count
+        self.fetched_count = fetched_count
+        super().__init__(
+            f"Fetched {fetched_count} unique findings, expected {expected_count}; "
+            "refusing to replace the local index"
+        )
+
+
 def _upsert_records(
     conn: sqlite3.Connection,
     records: list[FindingRecord],
@@ -143,26 +155,30 @@ def sync_index(
     while True:
         page = client.list_findings(page_number, 100)
         if first_page:
-            total_pages = page.total_pages
             upstream_public_total = page.total
             first_page = False
+        total_pages = max(total_pages, page.total_pages)
         display_total = max(total_pages, 1)
         progress_func(f"Syncing page {page_number}/{display_total}...")
         for item in page.items:
             fetched_by_id[item.id] = item
-        if page_number >= total_pages:
+        if page_number >= total_pages or not page.items:
             break
         page_number += 1
 
     previous_state = db.get_sync_state(conn)
     previous_active = previous_state.local_active_total
     fetched_count = len(fetched_by_id)
-    if (
-        previous_active > 0
-        and fetched_count < int(previous_active * config.SYNC_DROP_THRESHOLD_RATIO)
-        and not force
-    ):
-        raise SyncCountDropError(previous_active, fetched_count)
+    if not force:
+        if (
+            upstream_public_total > 0
+            and fetched_count < int(upstream_public_total * config.SYNC_DROP_THRESHOLD_RATIO)
+        ) or (upstream_public_total == 0 and fetched_count == 0):
+            raise SyncIncompleteError(upstream_public_total, fetched_count)
+        if previous_active > 0 and fetched_count <= int(
+            previous_active * config.SYNC_DROP_THRESHOLD_RATIO
+        ):
+            raise SyncCountDropError(previous_active, fetched_count)
 
     sync_finished_at = config.utc_now_iso()
     records = list(fetched_by_id.values())
@@ -193,6 +209,9 @@ def sync_index(
             "UPDATE findings SET tombstoned_at = ? "
             "WHERE tombstoned_at IS NULL AND id NOT IN (SELECT id FROM _sync_fetched_ids)",
             (sync_finished_at,),
+        )
+        conn.execute(
+            "DELETE FROM papers WHERE paper_key NOT IN (SELECT DISTINCT paper_key FROM findings)"
         )
 
         conn.execute("DELETE FROM findings_fts")
