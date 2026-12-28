@@ -16,6 +16,8 @@ PROJECT_URL = "https://github.com/puyokura/audit-science-cli"
 USER_AGENT = f"audit-science-cli/{__version__} (+{PROJECT_URL})"
 MIN_REQUEST_INTERVAL_SEC = 1.0
 HTTP_TIMEOUT_SEC = 30.0
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_RETRY_AFTER_SEC = 3600.0
 RETRY_MAX_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = (2.0, 4.0, 8.0)
 CIRCUIT_BREAKER_DEFAULT_SEC = 300.0
@@ -70,7 +72,7 @@ def iso_from_datetime(value: datetime) -> str:
     """Format a datetime as an ISO-8601 UTC string with a Z suffix."""
     if value.tzinfo is None:
         value = value.replace(tzinfo=UTC)
-    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def utc_now_iso() -> str:
