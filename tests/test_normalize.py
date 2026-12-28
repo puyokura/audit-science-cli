@@ -210,3 +210,67 @@ def test_read_input_text_converts_oserror_to_invalid_input(
 def test_fixture_json_loads(fixture_json: Callable[[str], Any]) -> None:
     data = fixture_json("stats_overview.json")
     assert data["confirmed_findings"] == 4633
+
+
+def test_extract_doi_additional_markup_and_boundaries() -> None:
+    text = "\n".join(
+        [
+            "**10.1038/s41586-020-00001**",
+            "論文10.1038/a。また10.1038/b、および（10.1000/c）。",
+            "10.1038/s41586-020-00001,PMC1234567",
+            "10.1038/a,10.1038/b",
+            "10.1002/(SICI)1097-0142(1999)85:1<1::AID-CNCR1>3.0.CO;2-X",
+            "https://europepmc.org/article/PMC/PMC1234567",
+            "10.1000/foo\x1b[31mbar",
+            "10.1000/foo)bar(",
+        ]
+    )
+    items = extract_identifiers(text, "refs.md")
+    by_key = {(item.identifier_type, item.normalized): item for item in items}
+
+    bold_and_comma = by_key[("doi", "10.1038/s41586-020-00001")]
+    assert [loc["line"] for loc in bold_and_comma.locations] == [1, 3]
+    assert ("doi", "10.1038/a") in by_key
+    assert ("doi", "10.1038/b") in by_key
+    assert ("doi", "10.1000/c") in by_key
+    assert ("pmcid", "PMC1234567") in by_key
+    assert (
+        "doi",
+        "10.1002/(sici)1097-0142(1999)85:1<1::aid-cncr1>3.0.co;2-x",
+    ) in by_key
+    assert all("foo" not in (item.normalized or "") for item in items)
+
+
+def test_normalize_direct_url_bom_query_and_control() -> None:
+    assert (
+        normalize_doi("https://www.doi.org/10.1038/S41586-020-00001") == "10.1038/s41586-020-00001"
+    )
+    assert normalize_doi("\ufeff10.1038/S41586-020-00001") == "10.1038/s41586-020-00001"
+    assert (
+        normalize_doi("https://doi.org/10.1038/S41586-020-00001?foo=bar#sec1")
+        == "10.1038/s41586-020-00001"
+    )
+    assert normalize_doi("10.1000/foo\x1b[31mbar") is None
+    assert normalize_doi("10.1000/foo)bar(") is None
+    assert (
+        normalize_pmcid("https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/?report=classic")
+        == "PMC1234567"
+    )
+    assert normalize_pmcid("\ufeffpmc1234567") == "PMC1234567"
+
+
+def test_read_utf16_and_utf8_bom_files(tmp_path: Path) -> None:
+    utf16_path = tmp_path / "refs_utf16.txt"
+    utf16_path.write_bytes("10.1038/s41586-020-00001\nPMC1234567\n".encode("utf-16"))
+    text, _ = read_input_text(str(utf16_path))
+    items = extract_identifiers(text, str(utf16_path))
+    assert {(item.identifier_type, item.normalized) for item in items} == {
+        ("doi", "10.1038/s41586-020-00001"),
+        ("pmcid", "PMC1234567"),
+    }
+
+    utf8_bom_path = tmp_path / "refs_bom.txt"
+    utf8_bom_path.write_bytes(b"\xef\xbb\xbf10.1038/s41586-020-00001\n")
+    text_bom, _ = read_input_text(str(utf8_bom_path))
+    bom_items = extract_identifiers(text_bom, str(utf8_bom_path))
+    assert bom_items[0].normalized == "10.1038/s41586-020-00001"
