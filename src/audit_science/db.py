@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -106,10 +108,89 @@ class ForeignDatabaseError(Exception):
     """Raised when a database file belongs to another application."""
 
 
+class SchemaVersionError(Exception):
+    """Raised when the index DB schema version differs in read-only mode."""
+
+    def __init__(self, current_version: int, expected_version: int) -> None:
+        self.current_version = current_version
+        self.expected_version = expected_version
+        super().__init__(
+            f"Index schema version mismatch (current_version={current_version}, "
+            f"expected_version={expected_version})."
+        )
+
+
+class IndexSchemaError(Exception):
+    """Raised when the index DB is missing required tables in read-only mode."""
+
+
+REQUIRED_TABLES = frozenset(
+    {
+        "papers",
+        "findings",
+        "findings_fts",
+        "finding_details",
+        "sync_state",
+        "rate_limit_state",
+    }
+)
+
+
 def _apply_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA foreign_keys = ON;")
+
+
+def _apply_readonly_pragmas(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("PRAGMA foreign_keys = ON;")
+
+
+def _connect_readonly(path: Path, *, immutable: bool) -> sqlite3.Connection:
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    if immutable:
+        uri += "&immutable=1"
+    conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+    try:
+        _apply_readonly_pragmas(conn)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+@contextmanager
+def _create_lock(path: Path) -> Iterator[None]:
+    if sys.platform == "win32":
+        yield
+        return
+    import fcntl
+
+    lock_path = Path(f"{path}.lock")
+    with lock_path.open("a+b") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _probe_metadata(conn: sqlite3.Connection, path: Path) -> tuple[int, int, set[str]]:
+    try:
+        row = conn.execute("PRAGMA application_id").fetchone()
+        version_row = conn.execute("PRAGMA user_version").fetchone()
+        tables = {
+            str(table_row[0])
+            for table_row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+    except sqlite3.DatabaseError as exc:
+        raise ForeignDatabaseError(f"Not a usable audit-science database: {path}") from exc
+    if row is None or version_row is None:
+        raise ForeignDatabaseError(f"Not a usable audit-science database: {path}")
+    return int(row[0]), int(version_row[0]), tables
 
 
 def _initialize_new(path: Path) -> sqlite3.Connection:
@@ -140,53 +221,86 @@ def _backup_database(path: Path) -> Path:
 
 
 def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Connection | None:
-    """Open the index DB, validating application_id and migrating via .bak if needed."""
-    path = db_path if db_path is not None else config.get_db_path()
-    if not path.exists():
-        if not create:
-            return None
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return _initialize_new(path)
+    """Open the index DB, validating application_id and migrating via .bak if needed.
 
-    if path.stat().st_size == 0:
+    With ``create=False`` the database is opened read-only and never created,
+    backed up, or modified. Missing, zero-byte, or uninitialized databases return
+    ``None``; schema version or required-table mismatches raise dedicated errors.
+    """
+    path = db_path if db_path is not None else config.get_db_path()
+
+    if not create:
+        if not path.exists() or path.stat().st_size == 0:
+            return None
+        wal_path = Path(f"{path}-wal")
+        has_live_wal = wal_path.exists() and wal_path.stat().st_size > 0
+        conn = _connect_readonly(path, immutable=not has_live_wal)
+        try:
+            app_id, user_version, tables = _probe_metadata(conn, path)
+            if app_id == 0 and not tables:
+                conn.close()
+                return None
+            if app_id != config.APP_ID:
+                raise ForeignDatabaseError(
+                    f"Database at {path} is not an audit-science index (application_id={app_id})."
+                )
+            if user_version != config.SCHEMA_VERSION:
+                raise SchemaVersionError(user_version, config.SCHEMA_VERSION)
+            missing = REQUIRED_TABLES - tables
+            if missing:
+                missing_list = ", ".join(sorted(missing))
+                raise IndexSchemaError(
+                    f"Index database at {path} is missing required tables: {missing_list}"
+                )
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    if not path.exists() or path.stat().st_size == 0:
         path.parent.mkdir(parents=True, exist_ok=True)
-        return _initialize_new(path)
+        with _create_lock(path):
+            return _initialize_new(path)
 
     try:
-        probe = sqlite3.connect(str(path))
+        probe = sqlite3.connect(str(path), isolation_level=None)
     except sqlite3.DatabaseError as exc:
         raise ForeignDatabaseError(f"Not a SQLite database: {path}") from exc
     try:
-        app_id = int(probe.execute("PRAGMA application_id").fetchone()[0])
-        user_version = int(probe.execute("PRAGMA user_version").fetchone()[0])
-        table_count = int(
-            probe.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").fetchone()[0]
-        )
-    except sqlite3.DatabaseError as exc:
-        raise ForeignDatabaseError(f"Not a usable audit-science database: {path}") from exc
-    finally:
+        app_id, user_version, tables = _probe_metadata(probe, path)
+    except Exception:
         probe.close()
+        raise
 
-    if app_id == 0 and table_count == 0:
+    if app_id == 0 and not tables:
+        probe.close()
+        path.parent.mkdir(parents=True, exist_ok=True)
         return _initialize_new(path)
 
     if app_id != config.APP_ID:
+        probe.close()
         raise ForeignDatabaseError(
             f"Database at {path} is not an audit-science index (application_id={app_id})."
         )
 
-    if user_version != config.SCHEMA_VERSION:
-        _backup_database(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return _initialize_new(path)
+    if user_version == config.SCHEMA_VERSION and not (REQUIRED_TABLES - tables):
+        try:
+            _apply_pragmas(probe)
+        except Exception:
+            probe.close()
+            raise
+        return probe
 
-    conn = sqlite3.connect(str(path), isolation_level=None)
+    # Flush uncheckpointed WAL frames into the main DB file before renaming it.
     try:
-        _apply_pragmas(conn)
-    except Exception:
-        conn.close()
-        raise
-    return conn
+        probe.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    finally:
+        probe.close()
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _create_lock(path):
+        _backup_database(path)
+        return _initialize_new(path)
 
 
 def get_sync_state(conn: sqlite3.Connection) -> SyncState:

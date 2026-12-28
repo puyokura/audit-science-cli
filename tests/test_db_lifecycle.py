@@ -136,3 +136,177 @@ def test_foreign_database_cli_exit_code_1(
     assert payload["ok"] is False
     assert payload["error"] == "foreign_database"
     assert foreign.read_bytes() == before
+
+
+def test_zero_byte_db_with_create_false_is_untouched(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty.db"
+    db_path.touch()
+    before = db_path.read_bytes()
+    mtime_before = db_path.stat().st_mtime_ns
+
+    assert db.open_db(db_path, create=False) is None
+    assert db_path.read_bytes() == before
+    assert db_path.stat().st_mtime_ns == mtime_before
+    assert db_path.stat().st_size == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["empty.db"]
+
+
+def test_headerless_sqlite_db_with_create_false_returns_none(tmp_path: Path) -> None:
+    db_path = tmp_path / "headerless.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE scratch (value TEXT)")
+    conn.execute("DROP TABLE scratch")
+    conn.commit()
+    conn.close()
+    assert db_path.stat().st_size > 0
+    before = db_path.read_bytes()
+    mtime_before = db_path.stat().st_mtime_ns
+
+    assert db.open_db(db_path, create=False) is None
+    assert db_path.read_bytes() == before
+    assert db_path.stat().st_mtime_ns == mtime_before
+    assert not Path(f"{db_path}.bak").exists()
+
+
+def test_zero_byte_db_with_create_true_is_initialized(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty.db"
+    db_path.touch()
+
+    conn = db.open_db(db_path, create=True)
+    assert conn is not None
+    try:
+        assert int(conn.execute("PRAGMA application_id").fetchone()[0]) == config.APP_ID
+        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == config.SCHEMA_VERSION
+        assert db.get_sync_state(conn).coverage == "not_synced"
+    finally:
+        conn.close()
+    assert not Path(f"{db_path}.bak").exists()
+
+
+def test_schema_version_mismatch_create_false_raises_and_preserves_files(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "versioned.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("CREATE TABLE marker (value TEXT)")
+    conn.execute("INSERT INTO marker (value) VALUES ('keep')")
+    conn.execute("PRAGMA user_version = 99")
+    conn.close()
+
+    backup_path = Path(f"{db_path}.bak")
+    backup_path.write_bytes(b"previous backup")
+    before = db_path.read_bytes()
+    mtime_before = db_path.stat().st_mtime_ns
+    backup_mtime_before = backup_path.stat().st_mtime_ns
+
+    with pytest.raises(db.SchemaVersionError) as exc_info:
+        db.open_db(db_path, create=False)
+    assert exc_info.value.current_version == 99
+    assert exc_info.value.expected_version == config.SCHEMA_VERSION
+
+    assert db_path.read_bytes() == before
+    assert db_path.stat().st_mtime_ns == mtime_before
+    assert backup_path.read_bytes() == b"previous backup"
+    assert backup_path.stat().st_mtime_ns == backup_mtime_before
+
+
+def test_schema_version_mismatch_create_false_without_existing_bak(tmp_path: Path) -> None:
+    db_path = tmp_path / "versioned-no-bak.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("PRAGMA user_version = 42")
+    conn.close()
+    before = db_path.read_bytes()
+    mtime_before = db_path.stat().st_mtime_ns
+    entries_before = sorted(p.name for p in tmp_path.iterdir())
+
+    with pytest.raises(db.SchemaVersionError):
+        db.open_db(db_path, create=False)
+    assert db_path.read_bytes() == before
+    assert db_path.stat().st_mtime_ns == mtime_before
+    assert not Path(f"{db_path}.bak").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == entries_before
+
+
+def test_missing_required_table_raises_index_schema_error_for_create_false(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "incomplete.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("DROP TABLE sync_state")
+    conn.close()
+    before = db_path.read_bytes()
+    mtime_before = db_path.stat().st_mtime_ns
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+    assert db_path.read_bytes() == before
+    assert db_path.stat().st_mtime_ns == mtime_before
+    assert not Path(f"{db_path}.bak").exists()
+
+    # create=True treats missing required tables as corruption and rebuilds via .bak.
+    recreated = db.open_db(db_path, create=True)
+    assert recreated is not None
+    try:
+        assert db.get_sync_state(recreated).coverage == "not_synced"
+    finally:
+        recreated.close()
+    assert Path(f"{db_path}.bak").exists()
+
+
+def test_valid_db_create_false_reads_sync_state_without_modifying_files(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "escaped dir" / "index ?#%日本語.db"
+    rw_conn = db.open_db(db_path)
+    assert rw_conn is not None
+    rw_conn.execute(
+        "UPDATE sync_state SET coverage = 'public_list_snapshot_as_of', snapshot_as_of = ? "
+        "WHERE singleton = 1",
+        ("2026-01-02T03:04:05+00:00",),
+    )
+    rw_conn.close()
+
+    before = db_path.read_bytes()
+    mtime_before = db_path.stat().st_mtime_ns
+    dir_before = sorted(p.name for p in db_path.parent.iterdir())
+
+    ro_conn = db.open_db(db_path, create=False)
+    assert ro_conn is not None
+    try:
+        state = db.get_sync_state(ro_conn)
+        assert state.coverage == "public_list_snapshot_as_of"
+        assert state.snapshot_as_of == "2026-01-02T03:04:05+00:00"
+        busy_timeout = int(ro_conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        foreign_keys = int(ro_conn.execute("PRAGMA foreign_keys").fetchone()[0])
+        assert busy_timeout == 5000
+        assert foreign_keys == 1
+        with pytest.raises(sqlite3.OperationalError):
+            ro_conn.execute(
+                "INSERT INTO papers (paper_key, title, fetched_at, updated_at) "
+                "VALUES ('x', 'x', 'now', 'now')"
+            )
+    finally:
+        ro_conn.close()
+
+    assert db_path.read_bytes() == before
+    assert db_path.stat().st_mtime_ns == mtime_before
+    assert sorted(p.name for p in db_path.parent.iterdir()) == dir_before
+
+
+def test_foreign_database_with_create_false_raises_and_is_untouched(tmp_path: Path) -> None:
+    foreign = tmp_path / "foreign-ro.db"
+    conn = sqlite3.connect(str(foreign))
+    conn.execute("PRAGMA application_id = 999")
+    conn.execute("CREATE TABLE other (value TEXT)")
+    conn.commit()
+    conn.close()
+    before = foreign.read_bytes()
+    mtime_before = foreign.stat().st_mtime_ns
+
+    with pytest.raises(db.ForeignDatabaseError):
+        db.open_db(foreign, create=False)
+    assert foreign.read_bytes() == before
+    assert foreign.stat().st_mtime_ns == mtime_before
