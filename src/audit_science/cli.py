@@ -11,7 +11,7 @@ from typing import Any, NoReturn
 
 from . import __version__, config, db
 from .checker import IndexNotReadyError, check_identifiers, freshness_fields
-from .db import IndexSchemaError, SchemaVersionError
+from .db import IndexAccessError, IndexSchemaError, SchemaVersionError
 from .details import get_finding_detail
 from .models import IdentifierInput
 from .normalize import (
@@ -334,6 +334,13 @@ def _handle_exception(exc: Exception) -> int:
             "invalid_index",
             str(exc),
             hint="Run 'audit-science sync-index' to rebuild the local index.",
+        )
+        return 1
+    if isinstance(exc, IndexAccessError):
+        _emit_error(
+            "index_access_error",
+            str(exc),
+            hint="Check the index path, file permissions, and SQLite lock state.",
         )
         return 1
     if isinstance(exc, db.ForeignDatabaseError):

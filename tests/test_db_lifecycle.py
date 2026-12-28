@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -310,3 +311,30 @@ def test_foreign_database_with_create_false_raises_and_is_untouched(tmp_path: Pa
         db.open_db(foreign, create=False)
     assert foreign.read_bytes() == before
     assert foreign.stat().st_mtime_ns == mtime_before
+
+
+def test_readonly_file_and_directory_are_readable(tmp_path: Path) -> None:
+    readonly_dir = tmp_path / "readonly"
+    db_path = readonly_dir / "index.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.close()
+    os.chmod(db_path, 0o444)
+    os.chmod(readonly_dir, 0o555)
+    try:
+        ro_conn = db.open_db(db_path, create=False)
+        assert ro_conn is not None
+        try:
+            assert db.get_sync_state(ro_conn).coverage == "not_synced"
+        finally:
+            ro_conn.close()
+    finally:
+        os.chmod(readonly_dir, 0o755)
+        os.chmod(db_path, 0o644)
+
+
+def test_directory_path_is_reported_as_access_error(tmp_path: Path) -> None:
+    with pytest.raises(db.IndexAccessError):
+        db.open_db(tmp_path, create=False)
+    with pytest.raises(db.IndexAccessError):
+        db.open_db(tmp_path, create=True)

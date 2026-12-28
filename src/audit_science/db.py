@@ -124,6 +124,10 @@ class IndexSchemaError(Exception):
     """Raised when the index DB is missing required tables in read-only mode."""
 
 
+class IndexAccessError(Exception):
+    """Raised when the index DB cannot be opened due to I/O, permissions, or locks."""
+
+
 REQUIRED_TABLES = frozenset(
     {
         "papers",
@@ -151,9 +155,15 @@ def _connect_readonly(path: Path, *, immutable: bool) -> sqlite3.Connection:
     uri = f"{path.resolve().as_uri()}?mode=ro"
     if immutable:
         uri += "&immutable=1"
-    conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+    try:
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+    except sqlite3.OperationalError as exc:
+        raise IndexAccessError(f"Cannot open index database {path}: {exc}") from exc
     try:
         _apply_readonly_pragmas(conn)
+    except sqlite3.OperationalError as exc:
+        conn.close()
+        raise IndexAccessError(f"Cannot access index database {path}: {exc}") from exc
     except Exception:
         conn.close()
         raise
@@ -186,6 +196,8 @@ def _probe_metadata(conn: sqlite3.Connection, path: Path) -> tuple[int, int, set
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
+    except sqlite3.OperationalError as exc:
+        raise IndexAccessError(f"Cannot read index database {path}: {exc}") from exc
     except sqlite3.DatabaseError as exc:
         raise ForeignDatabaseError(f"Not a usable audit-science database: {path}") from exc
     if row is None or version_row is None:
@@ -264,6 +276,8 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
 
     try:
         probe = sqlite3.connect(str(path), isolation_level=None)
+    except sqlite3.OperationalError as exc:
+        raise IndexAccessError(f"Cannot open index database {path}: {exc}") from exc
     except sqlite3.DatabaseError as exc:
         raise ForeignDatabaseError(f"Not a SQLite database: {path}") from exc
     try:
