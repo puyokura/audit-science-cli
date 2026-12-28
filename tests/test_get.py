@@ -1,0 +1,290 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from audit_science import cli, config, db
+
+
+def _run_get(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, Any], str]:
+    exit_code = cli.main(["get", *args])
+    captured = capsys.readouterr()
+    payload: dict[str, Any] = json.loads(captured.out)
+    return exit_code, payload, captured.err
+
+
+def _add_get_route(server: Any, fixture_json: Callable[[str], Any]) -> None:
+    server.add_route("/rpc/findings.get", fixture_json("finding_get_9113.json"))
+
+
+def test_get_default_hides_script_and_evidence_and_has_safety_fields(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", str(audit_server.base_url))
+    _add_get_route(audit_server, fixture_json)
+    exit_code, payload, stderr = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert stderr == ""
+    assert payload["ok"] is True
+    assert payload["status"] == "active"
+    assert payload["source"] == "upstream"
+    assert payload["stale"] is False
+    assert payload["finding_id"] == 9113
+    assert payload["fetched_at"].endswith("Z")
+    assert payload["finding"]["id"] == 9113
+    assert payload["finding"]["title"].startswith("All 12,005")
+    assert payload["paper"]["doi"] == "10.1038/s41586-024-08465-y"
+    assert payload["reviews"][0]["id"] == 9207
+    assert payload["sibling_findings"][0]["id"] == 10841
+    assert payload["verification_sha256"] == (
+        "416fb5c52a439d026ce679fda1204c0ddf1626a3f33001c6f28ff5863dd9cadf"
+    )
+    assert payload["untrusted_external_data"] is True
+    assert payload["safety_note"] == config.SAFETY_NOTE
+    assert payload["truncated"] is False
+    assert "verification_script" not in payload
+    assert "verification_output" not in payload
+    assert "evidence_json" not in payload
+    for key in (
+        "verification_script",
+        "verification_output",
+        "evidence_json",
+        "verification_sha256",
+    ):
+        assert key not in payload["finding"]
+    assert len(audit_server.requests) == 1
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        row = conn.execute(
+            "SELECT verification_script, evidence_json FROM finding_details WHERE finding_id = 9113"
+        ).fetchone()
+        assert row is not None
+        assert isinstance(row[0], str) and len(row[0]) > 100
+        assert isinstance(row[1], str) and "12005" in row[1]
+    finally:
+        conn.close()
+
+
+def test_get_include_script_evidence_and_truncation(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", str(audit_server.base_url))
+    _add_get_route(audit_server, fixture_json)
+    exit_code, payload, _ = _run_get(
+        capsys,
+        "9113",
+        "--include-script",
+        "--include-evidence",
+        "--max-chars",
+        "50",
+    )
+    assert exit_code == 0
+    assert payload["truncated"] is True
+    assert set(payload["truncated_fields"]) == {
+        "verification_script",
+        "verification_output",
+        "evidence_json",
+    }
+    assert len(payload["verification_script"]) == 50
+    assert len(payload["verification_output"]) == 50
+    assert len(payload["evidence_json"]) == 50
+    assert payload["untrusted_external_data"] is True
+    assert payload["safety_note"] == config.SAFETY_NOTE
+
+    audit_server.clear_routes()
+    _add_get_route(audit_server, fixture_json)
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute("DELETE FROM finding_details")
+    finally:
+        conn.close()
+    exit_code, payload, _ = _run_get(
+        capsys,
+        "9113",
+        "--include-script",
+        "--include-evidence",
+        "--max-chars",
+        "20000",
+    )
+    assert exit_code == 0
+    assert payload["truncated"] is False
+    assert len(payload["verification_script"]) > 100
+    assert json.loads(payload["evidence_json"])["n_rows"] == 12005
+
+
+def test_get_cache_ttl_and_sync_invalidation(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", str(audit_server.base_url))
+    current = [datetime(2026, 12, 29, 0, 0, 0, tzinfo=UTC)]
+    monkeypatch.setattr(config, "utc_now", lambda: current[0])
+
+    audit_server.add_route("/rpc/stats.overview", fixture_json("stats_overview.json"))
+    audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page1.json"))
+    audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page2.json"))
+    _add_get_route(audit_server, fixture_json)
+    assert cli.main(["sync-index"]) == 0
+    capsys.readouterr()
+
+    current[0] = current[0] + timedelta(hours=1)
+    exit_code, payload, _ = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert payload["source"] == "upstream"
+    get_requests = [
+        path for path, _ in audit_server.requests if path.startswith("/rpc/findings.get")
+    ]
+    assert len(get_requests) == 1
+
+    exit_code, payload, _ = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert payload["source"] == "local_cache"
+    assert payload["stale"] is False
+    get_requests = [
+        path for path, _ in audit_server.requests if path.startswith("/rpc/findings.get")
+    ]
+    assert len(get_requests) == 1
+
+    current[0] = current[0] + timedelta(hours=25)
+    exit_code, payload, _ = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert payload["source"] == "upstream"
+    get_requests = [
+        path for path, _ in audit_server.requests if path.startswith("/rpc/findings.get")
+    ]
+    assert len(get_requests) == 2
+
+    audit_server.clear_routes()
+    audit_server.add_route("/rpc/stats.overview", fixture_json("stats_overview.json"))
+    audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page1.json"))
+    audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page2.json"))
+    current[0] = current[0] + timedelta(hours=1)
+    assert cli.main(["sync-index"]) == 0
+    capsys.readouterr()
+    _add_get_route(audit_server, fixture_json)
+    exit_code, payload, _ = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert payload["source"] == "upstream"
+    get_requests = [
+        path for path, _ in audit_server.requests if path.startswith("/rpc/findings.get")
+    ]
+    assert len(get_requests) == 1
+
+
+def test_get_tombstoned_returns_only_deleted_state(
+    tombstoned_index: Path,
+    audit_server: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before = len(audit_server.requests)
+    exit_code, payload, _ = _run_get(capsys, "9115")
+    assert exit_code == 0
+    assert len(audit_server.requests) == before
+    assert payload["ok"] is True
+    assert payload["status"] == "tombstoned"
+    assert payload["finding_id"] == 9115
+    assert payload["tombstoned_at"] is not None
+    assert payload["finding_url"] == "https://audit.science/finding/9115"
+    assert payload["untrusted_external_data"] is True
+    assert payload["safety_note"] == config.SAFETY_NOTE
+    for key in ("finding", "paper", "summary", "verification_script", "evidence_json"):
+        assert key not in payload
+
+
+def _expire_cache(db_path: Path) -> None:
+    old = config.iso_from_datetime(config.utc_now() - timedelta(hours=25))
+    conn = db.open_db(db_path)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE finding_details SET fetched_at = ? WHERE finding_id = 9113",
+            (old,),
+        )
+    finally:
+        conn.close()
+
+
+def test_get_stale_fallback_on_429_and_network_failure(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", str(audit_server.base_url))
+    _add_get_route(audit_server, fixture_json)
+    exit_code, payload, _ = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert payload["source"] == "upstream"
+
+    _expire_cache(db_env)
+    audit_server.clear_routes()
+    audit_server.add_route(
+        "/rpc/findings.get",
+        {"error": "rate limited"},
+        status=429,
+        headers={"Retry-After": "60"},
+    )
+    exit_code, payload, _ = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert payload["source"] == "local_cache"
+    assert payload["stale"] is True
+    assert payload["stale_reason"].startswith("rate_limited")
+    assert payload["finding"]["id"] == 9113
+    assert payload["untrusted_external_data"] is True
+    assert len(audit_server.requests) == 1
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute("UPDATE rate_limit_state SET circuit_open_until = 0.0")
+    finally:
+        conn.close()
+    _expire_cache(db_env)
+    audit_server.clear_routes()
+    audit_server.add_route("/rpc/findings.get", b"", status=0)
+    exit_code, payload, _ = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert payload["source"] == "local_cache"
+    assert payload["stale"] is True
+    assert payload["stale_reason"].startswith("network_error")
+    assert len(audit_server.requests) == 4
+
+
+def test_get_without_cache_returns_upstream_error(
+    db_env: Path,
+    audit_server: Any,
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", str(audit_server.base_url))
+    audit_server.add_route("/rpc/findings.get", {"error": "not found"}, status=404)
+    exit_code, payload, _ = _run_get(capsys, "999999")
+    assert exit_code == 1
+    assert payload["ok"] is False
+    assert payload["error"] == "upstream_http_error"
+    assert payload["details"]["status_code"] == 404

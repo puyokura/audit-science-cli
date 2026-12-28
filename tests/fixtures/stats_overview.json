@@ -1,0 +1,9 @@
+{
+  "total_papers": 1500506,
+  "total_findings": 12602,
+  "confirmed_critical": 2024,
+  "confirmed_high": 2609,
+  "confirmed_medium_low": 6605,
+  "confirmed_findings": 4633,
+  "retracted_papers": 35
+}

@@ -1,0 +1,266 @@
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from audit_science import cli, config, db
+
+
+def _run_check(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, Any], str]:
+    exit_code = cli.main(["check", *args])
+    captured = capsys.readouterr()
+    payload: dict[str, Any] = json.loads(captured.out)
+    return exit_code, payload, captured.err
+
+
+def _set_snapshot_age(db_path: Path, hours: float) -> None:
+    snapshot = config.iso_from_datetime(config.utc_now() - timedelta(hours=hours))
+    conn = db.open_db(db_path)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE sync_state SET snapshot_as_of = ?, last_sync_finished_at = ? "
+            "WHERE singleton = 1",
+            (snapshot, snapshot),
+        )
+    finally:
+        conn.close()
+
+
+def test_check_three_layer_output_and_verbose(
+    synced_index: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exit_code, payload, stderr = _run_check(
+        capsys,
+        "--doi",
+        "10.1038/s41586-020-00001",
+        "--pmcid",
+        "PMC7654321",
+        "--doi",
+        "not-a-doi",
+        "--pmcid",
+        "PMC1234567",
+        "--doi",
+        "10.1000/none.0001",
+    )
+    assert exit_code == 0
+    assert stderr == ""
+    assert payload["ok"] is True
+    assert payload["coverage"] == "public_list_snapshot_as_of"
+    assert payload["freshness"] == "fresh"
+    assert payload["stale_index"] is False
+    assert isinstance(payload["index_age_hours"], float)
+    assert payload["scope_note"] == config.SCOPE_NOTE
+    assert payload["summary"] == {
+        "total_checked": 5,
+        "hits_count": 3,
+        "attention_count": 1,
+        "no_public_finding_count": 1,
+    }
+    assert len(payload["hits"]) == 3
+    assert len(payload["attention"]) == 1
+    assert "results" not in payload
+
+    doi_hit = next(
+        item for item in payload["hits"] if item["identifier"] == "10.1038/s41586-020-00001"
+    )
+    assert doi_hit["identifier_type"] == "doi"
+    assert doi_hit["status"] == "finding_present"
+    assert doi_hit["locations"] == []
+    assert doi_hit["paper"] == {
+        "pmcid": "PMC1234567",
+        "doi": "10.1038/s41586-020-00001",
+        "title": "Example Study",
+        "journal": "Nature",
+        "year": 2020,
+        "has_correction": False,
+        "has_expression_of_concern": False,
+        "is_retracted": False,
+        "pubpeer_url": "https://pubpeer.com/publications/EXAMPLE",
+    }
+    assert doi_hit["findings"] == [
+        {
+            "id": 9114,
+            "title": "Duplicated data series in Figure 2",
+            "summary": "Figure 2 panels overlap across treatment groups.",
+            "severity": "high",
+            "issue_type": "data_duplication",
+            "conclusion_impact": "undermines_key_figure",
+            "impact_grade": "B",
+            "finding_url": "https://audit.science/finding/9114",
+        }
+    ]
+
+    invalid = payload["attention"][0]
+    assert invalid["identifier"] == "not-a-doi"
+    assert invalid["identifier_type"] == "doi"
+    assert invalid["status"] == "invalid_identifier"
+    assert invalid["note"] == "Not a valid DOI."
+
+    exit_code, verbose_payload, _ = _run_check(
+        capsys,
+        "--verbose",
+        "--doi",
+        "10.1038/s41586-020-00001",
+        "--pmcid",
+        "PMC7654321",
+        "--doi",
+        "not-a-doi",
+        "--pmcid",
+        "PMC1234567",
+        "--doi",
+        "10.1000/none.0001",
+    )
+    assert exit_code == 0
+    assert len(verbose_payload["results"]) == 5
+    statuses = [item["status"] for item in verbose_payload["results"]]
+    assert statuses.count("finding_present") == 3
+    assert statuses.count("invalid_identifier") == 1
+    assert statuses.count("no_public_finding_as_of") == 1
+
+
+def test_check_file_extraction_merge_and_pmcid_null(
+    synced_index: Path,
+    fixtures_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    draft = fixtures_dir / "sample_draft.md"
+    exit_code, payload, _ = _run_check(capsys, "--file", str(draft))
+    assert exit_code == 0
+    assert payload["summary"] == {
+        "total_checked": 5,
+        "hits_count": 5,
+        "attention_count": 0,
+        "no_public_finding_count": 0,
+    }
+    battery = next(
+        item for item in payload["hits"] if item["identifier"] == "10.1038/s41586-024-08465-y"
+    )
+    assert battery["paper"]["pmcid"] is None
+    assert battery["paper"]["doi"] == "10.1038/s41586-024-08465-y"
+    assert battery["findings"][0]["id"] == 9113
+    assert battery["locations"] == [
+        {"file": str(draft), "line": 8, "raw": "doi:10.1038/s41586-024-08465-y"}
+    ]
+    example = next(
+        item for item in payload["hits"] if item["identifier"] == "10.1038/s41586-020-00001"
+    )
+    assert len(example["locations"]) == 3
+    assert example["locations"][1] == {
+        "file": str(draft),
+        "line": 4,
+        "raw": "doi:10.1038/s41586-020-00001.",
+    }
+    pmcid = next(item for item in payload["hits"] if item["identifier"] == "PMC1234567")
+    assert len(pmcid["locations"]) == 2
+
+    bib = fixtures_dir / "sample_refs.bib"
+    exit_code, bib_payload, _ = _run_check(capsys, "--file", str(bib))
+    assert exit_code == 0
+    assert bib_payload["summary"]["total_checked"] == 4
+    assert bib_payload["summary"]["hits_count"] == 4
+
+
+def test_check_tombstoned_had_previous_record(
+    tombstoned_index: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exit_code, payload, _ = _run_check(
+        capsys,
+        "--pmcid",
+        "PMC7654321",
+        "--doi",
+        "10.1000/none.0001",
+    )
+    assert exit_code == 0
+    assert payload["summary"] == {
+        "total_checked": 2,
+        "hits_count": 0,
+        "attention_count": 1,
+        "no_public_finding_count": 1,
+    }
+    assert payload["hits"] == []
+    assert len(payload["attention"]) == 1
+    attention = payload["attention"][0]
+    assert attention["identifier"] == "PMC7654321"
+    assert attention["identifier_type"] == "pmcid"
+    assert attention["status"] == "no_public_finding_as_of"
+    assert attention["had_previous_record"] is True
+    assert "false positive" in attention["note"]
+    assert attention["locations"] == []
+
+    exit_code, payload, _ = _run_check(capsys, "--doi", "10.1000/attention.0001")
+    assert exit_code == 0
+    assert payload["summary"]["attention_count"] == 1
+    assert payload["attention"][0]["had_previous_record"] is True
+
+
+def test_check_freshness_two_stage_boundaries(
+    synced_index: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _set_snapshot_age(synced_index, 1.0)
+    exit_code, payload, _ = _run_check(capsys, "--doi", "10.1038/s41586-020-00001")
+    assert exit_code == 0
+    assert payload["freshness"] == "fresh"
+    assert payload["stale_index"] is False
+    assert payload["hits"][0]["status"] == "finding_present"
+    assert payload["index_age_hours"] < 2
+
+    _set_snapshot_age(synced_index, 25.0)
+    exit_code, payload, _ = _run_check(capsys, "--doi", "10.1038/s41586-020-00001")
+    assert exit_code == 0
+    assert payload["freshness"] == "warn"
+    assert payload["stale_index"] is False
+    assert len(payload["hits"]) == 1
+
+    _set_snapshot_age(synced_index, 169.0)
+    exit_code, payload, _ = _run_check(
+        capsys,
+        "--doi",
+        "10.1038/s41586-020-00001",
+        "--doi",
+        "10.1000/none.0001",
+    )
+    assert exit_code == 0
+    assert payload["freshness"] == "stale_index"
+    assert payload["stale_index"] is True
+    assert payload["index_age_hours"] > 168
+    assert payload["hits"] == []
+    assert payload["summary"] == {
+        "total_checked": 2,
+        "hits_count": 0,
+        "attention_count": 1,
+        "no_public_finding_count": 1,
+    }
+    stale_entry = payload["attention"][0]
+    assert stale_entry["status"] == "stale_finding_unverified"
+    assert stale_entry["identifier"] == "10.1038/s41586-020-00001"
+    assert stale_entry["paper"]["title"] == "Example Study"
+    assert stale_entry["findings"][0]["id"] == 9114
+    assert "stale" in stale_entry["note"].lower()
+
+
+def test_check_unsynced_guard_does_not_touch_network(
+    db_env: Path,
+    audit_server: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", str(audit_server.base_url))
+    exit_code, payload, _ = _run_check(capsys, "--doi", "10.1038/s41586-020-00001")
+    assert exit_code == 2
+    assert payload == {
+        "ok": False,
+        "error": "index_not_ready",
+        "message": "Local index has not been synced yet.",
+        "hint": "Run 'audit-science sync-index' to build the local index.",
+        "details": {},
+    }
+    assert audit_server.requests == []
+    assert not db_env.exists()

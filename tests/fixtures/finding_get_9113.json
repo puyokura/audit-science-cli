@@ -1,0 +1,68 @@
+{
+  "finding": {
+    "id": 9113,
+    "paper_id": "PMID39939772",
+    "paper_title": "External Li supply reshapes Li deficiency and lifetime limit of batteries",
+    "paper_doi": "10.1038/s41586-024-08465-y",
+    "journal_canonical": "Nature",
+    "venue_tier": "flagship",
+    "field_canonical": "materials_science",
+    "year": 2025,
+    "citations": 267,
+    "is_on_pubpeer": true,
+    "pubpeer_url": "https://pubpeer.com/publications/740B3A15B670AC3FB115803218CE54",
+    "is_retracted": false,
+    "impact_score": 51.0,
+    "impact_grade": "A",
+    "category_canonical": "synthetic_or_prng_data",
+    "issue_type": "synthetic_or_prng_data",
+    "conclusion_impact": "changes_or_invalidates_outcome",
+    "effective_severity": "critical",
+    "effective_verdict": "confirmed",
+    "title": "All 12,005 Coulombic efficiency values in Figure 5a Source Data match a NumPy PRNG stream",
+    "summary": "All values in column D match a NumPy PRNG stream with seed 42.",
+    "created_at": "2026-12-17T14:24:54.161496Z",
+    "has_correction": false,
+    "has_expression_of_concern": false,
+    "evidence_json": {
+      "clip_range": [99.7, 100.1],
+      "column": "D (Coulombic efficiency (%))",
+      "n_rows": 12005
+    },
+    "verification_script": "import numpy as np\nvalues = np.random.RandomState(42).normal(99.94319, 0.0625, 12005)\nprint(values[:5])\n# The remainder of this script is intentionally longer than the truncation limit for tests.\n# 0123456789012345678901234567890123456789012345678901234567890123456789\n",
+    "verification_output": "N=12005, exact_2dp=12003/12005 (99.98%), within_0.01=12005/12005",
+    "verification_sha256": "416fb5c52a439d026ce679fda1204c0ddf1626a3f33001c6f28ff5863dd9cadf"
+  },
+  "paper": {
+    "pmcid": "PMID39939772",
+    "doi": "10.1038/s41586-024-08465-y",
+    "title": "External Li supply reshapes Li deficiency and lifetime limit of batteries",
+    "journal_canonical": "Nature",
+    "field_canonical": "materials_science",
+    "year": 2025,
+    "citations": 267,
+    "pubpeer_url": "https://pubpeer.com/publications/740B3A15B670AC3FB115803218CE54",
+    "is_retracted": false,
+    "has_correction": false,
+    "has_expression_of_concern": false
+  },
+  "linked_papers": [],
+  "reviews": [
+    {
+      "id": 9207,
+      "finding_id": 9113,
+      "reviewer_agent": "stage2-adversarial",
+      "verdict": "confirmed",
+      "final_severity": "critical",
+      "rationale": "Independently reproduced the PRNG stream."
+    }
+  ],
+  "sibling_findings": [
+    {
+      "id": 10841,
+      "paper_id": "PMID39939772",
+      "title": "All 834 voltage measurements are bit-for-bit identical",
+      "summary": "A sibling finding."
+    }
+  ]
+}
