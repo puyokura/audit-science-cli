@@ -9,6 +9,7 @@ import pytest
 
 from audit_science import cli, config
 from audit_science.normalize import (
+    InvalidInputError,
     extract_identifiers,
     normalize_doi,
     normalize_pmcid,
@@ -46,6 +47,37 @@ def test_normalize_doi_rejects_invalid_and_keeps_versions_distinct() -> None:
     v2 = normalize_doi("10.1101/2020.01.01.123456v2")
     assert v1 is not None and v2 is not None
     assert v1 != v2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[10.1038/s41586-024-08465-y](https://doi.org/10.1038/s41586-024-08465-y)",
+        "`10.1038/s41586-024-08465-y`",
+        "https://doi.org/10.1038/s41586-024-08465-y?foo=bar#sec1",
+        "- 10.1038/s41586-024-08465-y:",
+    ],
+)
+def test_extract_doi_normalizes_markup_and_url_variants(text: str) -> None:
+    items = extract_identifiers(text, "input.md")
+    assert len(items) == 1
+    assert items[0].identifier_type == "doi"
+    assert items[0].normalized == "10.1038/s41586-024-08465-y"
+    assert len(items[0].locations) == (2 if text.startswith("[10.1038") else 1)
+
+
+def test_extract_doi_variants_deduplicate_to_one_identifier() -> None:
+    text = "\n".join(
+        [
+            "[10.1038/s41586-024-08465-y](https://doi.org/10.1038/s41586-024-08465-y)",
+            "`10.1038/s41586-024-08465-y`",
+            "https://doi.org/10.1038/s41586-024-08465-y?foo=bar#sec1",
+            "- 10.1038/s41586-024-08465-y:",
+        ]
+    )
+    items = extract_identifiers(text, "input.md")
+    assert len(items) == 1
+    assert items[0].normalized == "10.1038/s41586-024-08465-y"
 
 
 def test_normalize_pmcid_variants() -> None:
@@ -156,6 +188,23 @@ def test_input_file_errors_exit_code_2(
     oversized_payload: dict[str, Any] = json.loads(capsys.readouterr().out)
     assert oversized_payload["error"] == "input_too_large"
     assert oversized_payload["ok"] is False
+
+
+@pytest.mark.parametrize("error", [PermissionError("denied"), IsADirectoryError("is a directory")])
+def test_read_input_text_converts_oserror_to_invalid_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: OSError,
+) -> None:
+    target = tmp_path / "input.txt"
+    target.write_text("10.1000/abc\n", encoding="utf-8")
+
+    def raise_oserror(self: Path) -> bytes:
+        raise error
+
+    monkeypatch.setattr(Path, "read_bytes", raise_oserror)
+    with pytest.raises(InvalidInputError):
+        read_input_text(str(target))
 
 
 def test_fixture_json_loads(fixture_json: Callable[[str], Any]) -> None:

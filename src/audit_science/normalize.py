@@ -20,7 +20,7 @@ PMCID_URL_PREFIX_RE = re.compile(
 PMCID_RE = re.compile(r"^PMC\d+$")
 
 DOI_EXTRACT_RE = re.compile(
-    r"(?i)(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}(?:/|%2F)[^\s\"'<>{}]+"
+    r"(?i)(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}(?:/|%2F)[^\s\"'<>{}[\]?#`]+"
 )
 PMCID_EXTRACT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9/])"
@@ -29,7 +29,7 @@ PMCID_EXTRACT_RE = re.compile(
     r"PMC\d+(?![A-Za-z0-9])/?"
 )
 
-_TRAILING_PUNCTUATION = ".,;)]}>'\""
+_TRAILING_PUNCTUATION = ".,;)]}>:'\""
 _PAIRED_OPENERS = {")": "(", "]": "[", "}": "{"}
 
 
@@ -41,12 +41,22 @@ class InvalidInputError(Exception):
     """Raised for missing, unreadable, or binary input files."""
 
 
+def _has_unmatched_opener(value: str, opener: str, closer: str) -> bool:
+    depth = 0
+    for char in value:
+        if char == opener:
+            depth += 1
+        elif char == closer and depth > 0:
+            depth -= 1
+    return depth > 0
+
+
 def _strip_trailing_punctuation(value: str) -> str:
     result = value
     while result and result[-1] in _TRAILING_PUNCTUATION:
         last = result[-1]
         opener = _PAIRED_OPENERS.get(last)
-        if opener is not None and result.count(opener) >= result.count(last):
+        if opener is not None and _has_unmatched_opener(result[:-1], opener, last):
             break
         result = result[:-1]
     return result
@@ -82,13 +92,16 @@ def read_input_text(path: str) -> tuple[str, str]:
         source_name = "<stdin>"
     else:
         input_path = Path(path)
-        if not input_path.exists() or not input_path.is_file():
-            raise InvalidInputError(f"Input file not found: {path}")
-        if input_path.stat().st_size > config.MAX_INPUT_FILE_BYTES:
-            raise InputTooLargeError(
-                f"Input file exceeds {config.MAX_INPUT_FILE_BYTES} bytes: {path}"
-            )
-        data = input_path.read_bytes()
+        try:
+            if not input_path.exists() or not input_path.is_file():
+                raise InvalidInputError(f"Input file not found: {path}")
+            if input_path.stat().st_size > config.MAX_INPUT_FILE_BYTES:
+                raise InputTooLargeError(
+                    f"Input file exceeds {config.MAX_INPUT_FILE_BYTES} bytes: {path}"
+                )
+            data = input_path.read_bytes()
+        except OSError as exc:
+            raise InvalidInputError(f"Cannot read input file {path}: {exc}") from exc
         source_name = path
 
     if len(data) > config.MAX_INPUT_FILE_BYTES:
