@@ -37,21 +37,33 @@ def freshness_fields(
 
 
 def _merge_inputs(inputs: list[IdentifierInput]) -> list[IdentifierInput]:
-    merged: dict[tuple[str, str], IdentifierInput] = {}
+    merged: list[IdentifierInput] = []
+    by_key: dict[tuple[str, str], IdentifierInput] = {}
     for item in inputs:
-        key_value = item.normalized if item.normalized is not None else item.raw
-        key = (item.identifier_type, key_value)
-        existing = merged.get(key)
+        if item.normalized is None:
+            merged.append(
+                IdentifierInput(
+                    identifier_type=item.identifier_type,
+                    raw=item.raw,
+                    normalized=None,
+                    locations=list(item.locations),
+                )
+            )
+            continue
+        key = (item.identifier_type, item.normalized)
+        existing = by_key.get(key)
         if existing is None:
-            merged[key] = IdentifierInput(
+            entry = IdentifierInput(
                 identifier_type=item.identifier_type,
                 raw=item.raw,
                 normalized=item.normalized,
                 locations=list(item.locations),
             )
+            by_key[key] = entry
+            merged.append(entry)
         else:
             existing.locations.extend(item.locations)
-    return list(merged.values())
+    return merged
 
 
 def _paper_dict(row: tuple[Any, ...]) -> dict[str, Any]:

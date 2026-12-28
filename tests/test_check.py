@@ -268,3 +268,18 @@ def test_check_unsynced_guard_does_not_touch_network(
     }
     assert audit_server.requests == []
     assert not db_env.exists()
+
+
+def test_check_duplicate_invalid_identifiers_are_not_collapsed(
+    synced_index: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exit_code, payload, _ = _run_check(capsys, "--doi", "bad", "--doi", "bad")
+    assert exit_code == 0
+    assert payload["summary"] == {
+        "total_checked": 2,
+        "hits_count": 0,
+        "attention_count": 2,
+        "no_public_finding_count": 0,
+    }
+    assert len(payload["attention"]) == 2
