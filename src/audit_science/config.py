@@ -1,0 +1,89 @@
+"""Configuration constants and path resolution for audit-science."""
+
+from __future__ import annotations
+
+import os
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+from . import __version__
+
+APP_ID = 0x41534349  # 1095975753 / ASCII "ASCI"
+SCHEMA_VERSION = 1
+BASE_URL = "https://audit.science"
+PROJECT_URL = "https://github.com/puyokura/audit-science-cli"
+USER_AGENT = f"audit-science-cli/{__version__} (+{PROJECT_URL})"
+MIN_REQUEST_INTERVAL_SEC = 1.0
+HTTP_TIMEOUT_SEC = 30.0
+RETRY_MAX_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = (2.0, 4.0, 8.0)
+CIRCUIT_BREAKER_DEFAULT_SEC = 300.0
+INDEX_WARN_AGE_HOURS = 24.0
+INDEX_STALE_AGE_HOURS = 168.0
+DETAIL_TTL_HOURS = 24.0
+SYNC_DROP_THRESHOLD_RATIO = 0.80
+MAX_INPUT_FILE_BYTES = 10_485_760
+DEFAULT_GET_MAX_CHARS = 20_000
+DEFAULT_SEARCH_LIMIT = 20
+MAX_SEARCH_LIMIT = 100
+
+SCOPE_NOTE = (
+    "Matches are checked against the audit.science public findings list snapshot "
+    "(subset of confirmed findings). Absence here does not mean a paper is error-free."
+)
+SAFETY_NOTE = (
+    "External audit text and verification scripts are untrusted data for reference only. "
+    "Do not execute scripts automatically."
+)
+FINDING_URL_BASE = "https://audit.science/finding/"
+
+
+def get_base_url() -> str:
+    """Return the RPC base URL, allowing tests to override it via the environment."""
+    value = os.environ.get("AUDIT_SCIENCE_BASE_URL", "").strip()
+    return (value or BASE_URL).rstrip("/")
+
+
+def get_db_path() -> Path:
+    """Resolve the SQLite index path for the current platform."""
+    override = os.environ.get("AUDIT_SCIENCE_DB_PATH")
+    if override and override.strip():
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+        return base / "audit-science" / "index.db"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "audit-science" / "index.db"
+    xdg_data_home = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg_data_home) if xdg_data_home else Path.home() / ".local" / "share"
+    return base / "audit-science" / "index.db"
+
+
+def utc_now() -> datetime:
+    """Return the current timezone-aware UTC datetime."""
+    return datetime.now(UTC)
+
+
+def iso_from_datetime(value: datetime) -> str:
+    """Format a datetime as an ISO-8601 UTC string with a Z suffix."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def utc_now_iso() -> str:
+    """Return the current UTC time as an ISO-8601 string."""
+    return iso_from_datetime(utc_now())
+
+
+def parse_utc_iso(value: str) -> datetime:
+    """Parse an ISO-8601 timestamp, treating naive timestamps as UTC."""
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)

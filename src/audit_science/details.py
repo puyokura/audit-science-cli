@@ -1,0 +1,305 @@
+"""get implementation: finding detail cache, TTL invalidation, and safe output."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime
+from typing import Any
+
+from . import config, db
+from .rate_limit import RateLimitedError
+from .rpc import RpcClient, RpcHttpError, RpcNetworkError
+
+
+def _truncate(value: str | None, max_chars: int) -> tuple[str | None, bool]:
+    if value is None:
+        return None, False
+    if len(value) > max_chars:
+        return value[:max_chars], True
+    return value, False
+
+
+def _evidence_to_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _extract_detail_fields(
+    data: dict[str, Any],
+) -> tuple[str | None, str | None, str | None, str | None, list[Any], str]:
+    finding = data.get("finding")
+    finding_dict: dict[str, Any] = finding if isinstance(finding, dict) else {}
+    evidence_text = _evidence_to_text(finding_dict.get("evidence_json"))
+    script_value = finding_dict.get("verification_script")
+    output_value = finding_dict.get("verification_output")
+    sha_value = finding_dict.get("verification_sha256")
+    script_text = script_value if isinstance(script_value, str) else None
+    output_text = output_value if isinstance(output_value, str) else None
+    sha_text = sha_value if isinstance(sha_value, str) else None
+    reviews_value = data.get("reviews")
+    reviews: list[Any] = reviews_value if isinstance(reviews_value, list) else []
+    raw_json = json.dumps(data, ensure_ascii=False)
+    return evidence_text, script_text, output_text, sha_text, reviews, raw_json
+
+
+def _build_payload(
+    raw_data: dict[str, Any],
+    *,
+    finding_id: int,
+    source: str,
+    fetched_at: str,
+    evidence_text: str | None,
+    verification_script: str | None,
+    verification_output: str | None,
+    verification_sha256: str | None,
+    reviews: list[Any],
+    include_script: bool,
+    include_evidence: bool,
+    max_chars: int,
+    stale: bool = False,
+    stale_reason: str | None = None,
+) -> dict[str, Any]:
+    finding_value = raw_data.get("finding")
+    finding: dict[str, Any] = dict(finding_value) if isinstance(finding_value, dict) else {}
+    for key in (
+        "evidence_json",
+        "verification_script",
+        "verification_output",
+        "verification_sha256",
+    ):
+        finding.pop(key, None)
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "status": "active",
+        "finding_id": finding_id,
+        "source": source,
+        "fetched_at": fetched_at,
+        "stale": stale,
+        "finding": finding,
+        "paper": raw_data.get("paper", {}),
+        "linked_papers": raw_data.get("linked_papers", []),
+        "reviews": reviews,
+        "sibling_findings": raw_data.get("sibling_findings", []),
+        "verification_sha256": verification_sha256,
+        "untrusted_external_data": True,
+        "safety_note": config.SAFETY_NOTE,
+    }
+    if stale and stale_reason is not None:
+        payload["stale_reason"] = stale_reason
+
+    truncated = False
+    truncated_fields: list[str] = []
+    if include_script:
+        script_value, script_truncated = _truncate(verification_script, max_chars)
+        output_value, output_truncated = _truncate(verification_output, max_chars)
+        payload["verification_script"] = script_value
+        payload["verification_output"] = output_value
+        if script_truncated:
+            truncated = True
+            truncated_fields.append("verification_script")
+        if output_truncated:
+            truncated = True
+            truncated_fields.append("verification_output")
+    if include_evidence:
+        evidence_value, evidence_truncated = _truncate(evidence_text, max_chars)
+        payload["evidence_json"] = evidence_value
+        if evidence_truncated:
+            truncated = True
+            truncated_fields.append("evidence_json")
+    payload["truncated"] = truncated
+    if truncated_fields:
+        payload["truncated_fields"] = truncated_fields
+    return payload
+
+
+def _reviews_from_json(reviews_json: str | None) -> list[Any]:
+    if not reviews_json:
+        return []
+    try:
+        parsed = json.loads(reviews_json)
+    except json.JSONDecodeError:
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+def _build_from_cache(
+    cache_row: tuple[Any, ...],
+    *,
+    finding_id: int,
+    include_script: bool,
+    include_evidence: bool,
+    max_chars: int,
+    stale: bool = False,
+    stale_reason: str | None = None,
+) -> dict[str, Any] | None:
+    raw_json = cache_row[5]
+    if not isinstance(raw_json, str):
+        return None
+    try:
+        raw_data = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(raw_data, dict):
+        return None
+    evidence_text = cache_row[0] if isinstance(cache_row[0], str) else None
+    script_text = cache_row[1] if isinstance(cache_row[1], str) else None
+    output_text = cache_row[2] if isinstance(cache_row[2], str) else None
+    sha_text = cache_row[3] if isinstance(cache_row[3], str) else None
+    reviews = _reviews_from_json(cache_row[4] if isinstance(cache_row[4], str) else None)
+    return _build_payload(
+        raw_data,
+        finding_id=finding_id,
+        source="local_cache",
+        fetched_at=str(cache_row[6]),
+        evidence_text=evidence_text,
+        verification_script=script_text,
+        verification_output=output_text,
+        verification_sha256=sha_text,
+        reviews=reviews,
+        include_script=include_script,
+        include_evidence=include_evidence,
+        max_chars=max_chars,
+        stale=stale,
+        stale_reason=stale_reason,
+    )
+
+
+def get_finding_detail(
+    conn: sqlite3.Connection,
+    finding_id: int,
+    *,
+    include_script: bool = False,
+    include_evidence: bool = False,
+    max_chars: int = config.DEFAULT_GET_MAX_CHARS,
+    client: RpcClient | None = None,
+    base_url: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Return one finding detail, using local cache and upstream fetch as specified."""
+    if max_chars < 1:
+        raise ValueError("max_chars must be at least 1")
+    current_time = now if now is not None else config.utc_now()
+
+    local_row = conn.execute(
+        "SELECT tombstoned_at, finding_url FROM findings WHERE id = ?",
+        (finding_id,),
+    ).fetchone()
+    if local_row is not None and local_row[0] is not None:
+        return {
+            "ok": True,
+            "status": "tombstoned",
+            "finding_id": finding_id,
+            "tombstoned_at": local_row[0],
+            "finding_url": local_row[1],
+            "untrusted_external_data": True,
+            "safety_note": config.SAFETY_NOTE,
+        }
+
+    cache_row = conn.execute(
+        """
+        SELECT evidence_json, verification_script, verification_output,
+               verification_sha256, reviews_json, raw_json, fetched_at
+        FROM finding_details WHERE finding_id = ?
+        """,
+        (finding_id,),
+    ).fetchone()
+
+    cache_valid = False
+    if cache_row is not None and isinstance(cache_row[6], str):
+        try:
+            fetched_dt = config.parse_utc_iso(cache_row[6])
+            age_seconds = (current_time - fetched_dt).total_seconds()
+            within_ttl = age_seconds <= config.DETAIL_TTL_HOURS * 3600.0
+            after_sync = True
+            state = db.get_sync_state(conn)
+            if state.last_sync_finished_at is not None:
+                last_sync_dt = config.parse_utc_iso(state.last_sync_finished_at)
+                after_sync = fetched_dt >= last_sync_dt
+            cache_valid = within_ttl and after_sync
+        except ValueError:
+            cache_valid = False
+
+    if cache_valid and cache_row is not None:
+        cached = _build_from_cache(
+            cache_row,
+            finding_id=finding_id,
+            include_script=include_script,
+            include_evidence=include_evidence,
+            max_chars=max_chars,
+        )
+        if cached is not None:
+            return cached
+
+    rpc_client = client if client is not None else RpcClient(conn, base_url=base_url)
+    try:
+        data = rpc_client.get_finding(finding_id)
+    except (RateLimitedError, RpcNetworkError, RpcHttpError) as exc:
+        if cache_row is not None:
+            if isinstance(exc, RateLimitedError):
+                reason = f"rate_limited (retry_after={exc.retry_after:.1f}s)"
+            elif isinstance(exc, RpcHttpError):
+                reason = f"upstream_http_error ({exc.status_code})"
+            else:
+                reason = f"network_error ({exc.message})"
+            cached = _build_from_cache(
+                cache_row,
+                finding_id=finding_id,
+                include_script=include_script,
+                include_evidence=include_evidence,
+                max_chars=max_chars,
+                stale=True,
+                stale_reason=reason,
+            )
+            if cached is not None:
+                return cached
+        raise
+
+    evidence_text, script_text, output_text, sha_text, reviews, raw_json = _extract_detail_fields(
+        data
+    )
+    fetched_at = config.iso_from_datetime(current_time)
+    conn.execute(
+        """
+        INSERT INTO finding_details (
+            finding_id, evidence_json, verification_script, verification_output,
+            verification_sha256, reviews_json, raw_json, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(finding_id) DO UPDATE SET
+            evidence_json = excluded.evidence_json,
+            verification_script = excluded.verification_script,
+            verification_output = excluded.verification_output,
+            verification_sha256 = excluded.verification_sha256,
+            reviews_json = excluded.reviews_json,
+            raw_json = excluded.raw_json,
+            fetched_at = excluded.fetched_at
+        """,
+        (
+            finding_id,
+            evidence_text,
+            script_text,
+            output_text,
+            sha_text,
+            json.dumps(reviews, ensure_ascii=False),
+            raw_json,
+            fetched_at,
+        ),
+    )
+    return _build_payload(
+        data,
+        finding_id=finding_id,
+        source="upstream",
+        fetched_at=fetched_at,
+        evidence_text=evidence_text,
+        verification_script=script_text,
+        verification_output=output_text,
+        verification_sha256=sha_text,
+        reviews=reviews,
+        include_script=include_script,
+        include_evidence=include_evidence,
+        max_chars=max_chars,
+    )

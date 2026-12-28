@@ -1,0 +1,133 @@
+"""DOI / PMCID normalization and identifier extraction from text files."""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+from . import config
+from .models import IdentifierInput, Location
+
+DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
+DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$")
+PMCID_URL_PREFIX_RE = re.compile(
+    r"^(?:https?://(?:www\.)?ncbi\.nlm\.nih\.gov/pmc/articles/"
+    r"|https?://pmc\.ncbi\.nlm\.nih\.gov/articles/)",
+    re.IGNORECASE,
+)
+PMCID_RE = re.compile(r"^PMC\d+$")
+
+DOI_EXTRACT_RE = re.compile(
+    r"(?i)(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}(?:/|%2F)[^\s\"'<>{}]+"
+)
+PMCID_EXTRACT_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9/])"
+    r"(?:https?://(?:www\.)?ncbi\.nlm\.nih\.gov/pmc/articles/"
+    r"|https?://pmc\.ncbi\.nlm\.nih\.gov/articles/)?"
+    r"PMC\d+(?![A-Za-z0-9])/?"
+)
+
+_TRAILING_PUNCTUATION = ".,;)]}>'\""
+_PAIRED_OPENERS = {")": "(", "]": "[", "}": "{"}
+
+
+class InputTooLargeError(Exception):
+    """Raised when an input file exceeds the configured size limit."""
+
+
+class InvalidInputError(Exception):
+    """Raised for missing, unreadable, or binary input files."""
+
+
+def _strip_trailing_punctuation(value: str) -> str:
+    result = value
+    while result and result[-1] in _TRAILING_PUNCTUATION:
+        last = result[-1]
+        opener = _PAIRED_OPENERS.get(last)
+        if opener is not None and result.count(opener) >= result.count(last):
+            break
+        result = result[:-1]
+    return result
+
+
+def normalize_doi(value: str) -> str | None:
+    """Normalize a DOI string, returning None when it is not a valid DOI."""
+    candidate = value.strip()
+    candidate = unquote(candidate)
+    candidate = DOI_PREFIX_RE.sub("", candidate, count=1)
+    candidate = _strip_trailing_punctuation(candidate)
+    candidate = candidate.lower()
+    if DOI_RE.fullmatch(candidate) is None:
+        return None
+    return candidate
+
+
+def normalize_pmcid(value: str) -> str | None:
+    """Normalize a PMCID string, returning None when it is not a valid PMCID."""
+    candidate = value.strip()
+    candidate = PMCID_URL_PREFIX_RE.sub("", candidate, count=1)
+    candidate = candidate.rstrip("/")
+    candidate = candidate.upper()
+    if PMCID_RE.fullmatch(candidate) is None:
+        return None
+    return candidate
+
+
+def read_input_text(path: str) -> tuple[str, str]:
+    """Read a UTF-8 text input, rejecting oversized and binary content."""
+    if path == "-":
+        data = sys.stdin.buffer.read(config.MAX_INPUT_FILE_BYTES + 1)
+        source_name = "<stdin>"
+    else:
+        input_path = Path(path)
+        if not input_path.exists() or not input_path.is_file():
+            raise InvalidInputError(f"Input file not found: {path}")
+        if input_path.stat().st_size > config.MAX_INPUT_FILE_BYTES:
+            raise InputTooLargeError(
+                f"Input file exceeds {config.MAX_INPUT_FILE_BYTES} bytes: {path}"
+            )
+        data = input_path.read_bytes()
+        source_name = path
+
+    if len(data) > config.MAX_INPUT_FILE_BYTES:
+        raise InputTooLargeError(
+            f"Input exceeds {config.MAX_INPUT_FILE_BYTES} bytes: {source_name}"
+        )
+    if b"\x00" in data:
+        raise InvalidInputError(f"Binary input is not supported: {source_name}")
+    return data.decode("utf-8", errors="replace"), source_name
+
+
+def extract_identifiers(text: str, source_name: str) -> list[IdentifierInput]:
+    """Extract DOI and PMCID occurrences, deduplicated by normalized identifier."""
+    grouped: dict[tuple[str, str], IdentifierInput] = {}
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        matches: list[tuple[int, str, str]] = []
+        for match in DOI_EXTRACT_RE.finditer(line):
+            matches.append((match.start(), "doi", match.group(0)))
+        for match in PMCID_EXTRACT_RE.finditer(line):
+            matches.append((match.start(), "pmcid", match.group(0)))
+        matches.sort(key=lambda item: item[0])
+
+        for _, kind, raw in matches:
+            if kind == "doi":
+                normalized = normalize_doi(raw)
+            else:
+                normalized = normalize_pmcid(raw)
+            if normalized is None:
+                continue
+            key = (kind, normalized)
+            entry = grouped.get(key)
+            if entry is None:
+                entry = IdentifierInput(
+                    identifier_type=kind,
+                    raw=normalized,
+                    normalized=normalized,
+                    locations=[],
+                )
+                grouped[key] = entry
+            location: Location = {"file": source_name, "line": line_number, "raw": raw}
+            entry.locations.append(location)
+    return list(grouped.values())
