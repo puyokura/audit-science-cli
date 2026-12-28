@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import time
 import urllib.error
@@ -15,7 +16,10 @@ from typing import Any
 from . import config
 from .models import FindingRecord, FindingsPage, StatsOverview
 from .normalize import normalize_doi, normalize_pmcid
-from .rate_limit import RateLimitedError, record_circuit_open, reserve_slot
+from .rate_limit import RateLimitedError, http_request_lock, record_circuit_open, reserve_slot
+
+_SQLITE_INT_MIN = -(2**63)
+_SQLITE_INT_MAX = 2**63 - 1
 
 
 class RpcError(Exception):
@@ -42,6 +46,14 @@ class RpcNetworkError(RpcError):
     """Raised after retryable network errors are exhausted."""
 
 
+class InvalidBaseUrlError(RpcError):
+    """Raised when base_url is not a valid http(s) URL with a network location."""
+
+
+class ResponseTooLargeError(RpcError):
+    """Raised when an upstream response exceeds config.MAX_RESPONSE_BYTES."""
+
+
 class RpcHttpError(RpcError):
     """Raised for non-retryable HTTP status errors or exhausted 5xx responses."""
 
@@ -62,57 +74,115 @@ class RpcHttpError(RpcError):
         self.body = body
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP redirects instead of following them."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+def _validate_base_url(value: str) -> str:
+    cleaned = value.strip().rstrip("/")
+    try:
+        parts = urllib.parse.urlsplit(cleaned)
+    except ValueError as exc:
+        raise InvalidBaseUrlError(f"Invalid base_url: {value!r}") from exc
+    if (
+        parts.scheme.lower() not in ("http", "https")
+        or not parts.netloc
+        or not parts.hostname
+        or any(char.isspace() for char in parts.netloc)
+    ):
+        raise InvalidBaseUrlError(
+            f"Invalid base_url (expected http/https URL with host): {value!r}"
+        )
+    return cleaned
+
+
 def parse_retry_after(value: str | None) -> float:
     """Parse an HTTP Retry-After header, falling back to the default breaker window."""
     if value is None or not value.strip():
         return config.CIRCUIT_BREAKER_DEFAULT_SEC
     text = value.strip()
+    seconds: float
     try:
         seconds = float(text)
     except ValueError:
         try:
             parsed = parsedate_to_datetime(text)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            seconds = (parsed - config.utc_now()).total_seconds()
         except (TypeError, ValueError, OverflowError):
             return config.CIRCUIT_BREAKER_DEFAULT_SEC
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        seconds = (parsed - config.utc_now()).total_seconds()
-    if seconds < 0:
-        return 0.0
-    return seconds
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        return config.CIRCUIT_BREAKER_DEFAULT_SEC
+    return min(seconds, config.MAX_RETRY_AFTER_SEC)
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise SchemaChangedError(f"Non-finite JSON constant is not allowed: {value}")
+
+
+def _ensure_sqlite_int(value: int, label: str) -> int:
+    if not _SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX:
+        raise SchemaChangedError(f"{label} is outside the SQLite 64-bit integer range")
+    return value
+
+
+def _ensure_utf8(value: str, label: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SchemaChangedError(f"{label} is not valid UTF-8 text") from exc
+    return value
 
 
 def _require_int(value: Any, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise SchemaChangedError(f"Required integer field is missing or invalid: {field}")
-    return value
+    return _ensure_sqlite_int(value, field)
 
 
 def _require_str(value: Any, field: str) -> str:
     if not isinstance(value, str):
         raise SchemaChangedError(f"Required string field is missing or invalid: {field}")
-    return value
+    return _ensure_utf8(value, field)
 
 
 def _optional_str(value: Any, default: str = "") -> str:
-    return value if isinstance(value, str) else default
+    return _ensure_utf8(value, "optional string") if isinstance(value, str) else default
 
 
 def _optional_str_or_none(value: Any) -> str | None:
-    return value if isinstance(value, str) else None
+    return _ensure_utf8(value, "optional string") if isinstance(value, str) else None
 
 
-def _optional_int(value: Any) -> int | None:
+def _optional_int(value: Any, field: str = "optional integer") -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    return value
+    return _ensure_sqlite_int(value, field)
 
 
 def _optional_float(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        try:
+            result = float(value)
+        except OverflowError as exc:
+            raise SchemaChangedError("Numeric field is not finite") from exc
+        if not math.isfinite(result):
+            raise SchemaChangedError("Numeric field is not finite")
+        return result
     return None
 
 
@@ -140,6 +210,10 @@ def parse_finding_item(item: Any) -> FindingRecord:
         paper_doi = item.get("doi")
     if paper_doi is None:
         paper_doi = item.get("doi_normalized")
+    if isinstance(paper_id, str):
+        _ensure_utf8(paper_id, "items[].paper_id")
+    if isinstance(paper_doi, str):
+        _ensure_utf8(paper_doi, "items[].paper_doi")
     pmcid = normalize_pmcid(paper_id) if isinstance(paper_id, str) else None
     doi_normalized = normalize_doi(paper_doi) if isinstance(paper_doi, str) else None
     if pmcid is None and doi_normalized is None:
@@ -175,8 +249,8 @@ def parse_finding_item(item: Any) -> FindingRecord:
         created_at=_optional_str_or_none(item.get("created_at")),
         journal=journal,
         field=field,
-        year=_optional_int(item.get("year")),
-        citations=_optional_int(item.get("citations")),
+        year=_optional_int(item.get("year"), "items[].year"),
+        citations=_optional_int(item.get("citations"), "items[].citations"),
         has_correction=_optional_bool(item.get("has_correction")),
         has_expression_of_concern=_optional_bool(item.get("has_expression_of_concern")),
         is_retracted=_optional_bool(item.get("is_retracted")),
@@ -195,8 +269,10 @@ class RpcClient:
         user_agent: str | None = None,
     ) -> None:
         self.conn = conn
-        self.base_url = (base_url if base_url is not None else config.get_base_url()).rstrip("/")
+        raw_base = base_url if base_url is not None else config.get_base_url()
+        self.base_url = _validate_base_url(raw_base)
         self.user_agent = user_agent if user_agent is not None else config.USER_AGENT
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     def _build_url(self, path: str, params: dict[str, str] | None) -> str:
         url = f"{self.base_url}{path}"
@@ -216,30 +292,47 @@ class RpcClient:
         return attempt_index + 1
 
     def _request_json(self, path: str, params: dict[str, str] | None = None) -> Any:
+        self.base_url = _validate_base_url(self.base_url)
         url = self._build_url(path, params)
         attempt_index = 0
         while True:
-            reserve_slot(self.conn)
-            request = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": self.user_agent,
-                    "Accept": "application/json",
-                },
-                method="GET",
-            )
+            status: int | None = None
+            retry_after_header: str | None = None
+            error_body = ""
+            raw_body = b""
+            http_exc: urllib.error.HTTPError | None = None
             try:
-                with urllib.request.urlopen(request, timeout=config.HTTP_TIMEOUT_SEC) as resp:
-                    raw_body = resp.read()
-            except urllib.error.HTTPError as exc:
-                status = int(exc.code)
-                retry_after_header = exc.headers.get("Retry-After") if exc.headers else None
-                try:
-                    error_body = exc.read().decode("utf-8", errors="replace")
-                except Exception:
-                    error_body = ""
-                finally:
-                    exc.close()
+                with http_request_lock(self.conn):
+                    reserve_slot(self.conn)
+                    request = urllib.request.Request(
+                        url,
+                        headers={
+                            "User-Agent": self.user_agent,
+                            "Accept": "application/json",
+                        },
+                        method="GET",
+                    )
+                    try:
+                        with self._opener.open(request, timeout=config.HTTP_TIMEOUT_SEC) as resp:
+                            raw_body = resp.read(config.MAX_RESPONSE_BYTES + 1)
+                    except urllib.error.HTTPError as exc:
+                        http_exc = exc
+                        status = int(exc.code)
+                        retry_after_header = exc.headers.get("Retry-After") if exc.headers else None
+                        try:
+                            error_body = exc.read(config.MAX_RESPONSE_BYTES + 1).decode(
+                                "utf-8", errors="replace"
+                            )
+                        except Exception:
+                            error_body = ""
+                        finally:
+                            exc.close()
+            except (urllib.error.URLError, TimeoutError, ConnectionResetError) as exc:
+                network_error = RpcNetworkError(f"Network error while contacting upstream: {exc}")
+                attempt_index = self._retry_or_raise(network_error, attempt_index)
+                continue
+
+            if status is not None:
                 if status == 429:
                     retry_after = parse_retry_after(retry_after_header)
                     record_circuit_open(self.conn, retry_after)
@@ -247,31 +340,31 @@ class RpcClient:
                         retry_after,
                         f"Upstream returned HTTP 429; pausing requests for "
                         f"{retry_after:.1f} seconds",
-                    ) from exc
+                    ) from http_exc
                 if 500 <= status <= 599:
-                    http_error = RpcHttpError(
+                    server_error = RpcHttpError(
                         status,
                         f"Upstream returned HTTP {status}",
                         body=error_body,
                     )
-                    attempt_index = self._retry_or_raise(http_error, attempt_index)
+                    attempt_index = self._retry_or_raise(server_error, attempt_index)
                     continue
                 raise RpcHttpError(
                     status,
                     f"Upstream returned HTTP {status}",
                     body=error_body,
-                ) from exc
-            except (urllib.error.URLError, TimeoutError, ConnectionResetError) as exc:
-                network_error = RpcNetworkError(f"Network error while contacting upstream: {exc}")
-                attempt_index = self._retry_or_raise(network_error, attempt_index)
-                continue
+                ) from http_exc
 
+            if len(raw_body) > config.MAX_RESPONSE_BYTES:
+                raise ResponseTooLargeError(
+                    f"Upstream response exceeds maximum size of {config.MAX_RESPONSE_BYTES} bytes"
+                )
             try:
                 text = raw_body.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise SchemaChangedError("Upstream response is not valid UTF-8") from exc
             try:
-                return json.loads(text)
+                return json.loads(text, parse_constant=_reject_json_constant)
             except json.JSONDecodeError as exc:
                 raise SchemaChangedError("Upstream response is not valid JSON") from exc
 

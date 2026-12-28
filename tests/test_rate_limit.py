@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -164,3 +167,147 @@ def test_multi_process_rate_limit_and_circuit_breaker(
         assert float(row[0]) > time.time()
     finally:
         check_conn.close()
+
+
+def test_reserve_slot_recovers_from_clock_rollback(tmp_path: Path) -> None:
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        now = time.time()
+        conn.execute(
+            "UPDATE rate_limit_state SET next_allowed_at = ?, circuit_open_until = 0.0 "
+            "WHERE singleton = 1",
+            (now + 10000.0,),
+        )
+        start = time.monotonic()
+        reserve_slot(conn, interval=0.01)
+        elapsed = time.monotonic() - start
+        assert elapsed < 1.0
+        row = conn.execute(
+            "SELECT next_allowed_at FROM rate_limit_state WHERE singleton = 1"
+        ).fetchone()
+        assert row is not None
+        assert math.isfinite(float(row[0]))
+        assert float(row[0]) <= time.time() + 1.0
+    finally:
+        conn.close()
+
+
+def test_record_circuit_open_rejects_non_finite_and_bounds_delay(tmp_path: Path) -> None:
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        for bad in (math.inf, -math.inf, math.nan, -10.0, 1e300):
+            record_circuit_open(conn, bad)
+            row = conn.execute(
+                "SELECT circuit_open_until FROM rate_limit_state WHERE singleton = 1"
+            ).fetchone()
+            assert row is not None
+            until = float(row[0])
+            assert math.isfinite(until)
+            assert until <= time.time() + config.MAX_RETRY_AFTER_SEC + 5.0
+            if bad in (math.inf, -math.inf, math.nan, -10.0):
+                assert until <= time.time() + config.CIRCUIT_BREAKER_DEFAULT_SEC + 5.0
+        with pytest.raises(RateLimitedError) as exc_info:
+            reserve_slot(conn)
+        assert math.isfinite(exc_info.value.retry_after)
+        assert 0 < exc_info.value.retry_after <= config.MAX_RETRY_AFTER_SEC
+        assert math.isfinite(RateLimitedError(math.inf).retry_after)
+        assert math.isfinite(RateLimitedError(math.nan).retry_after)
+    finally:
+        conn.close()
+
+
+class _SlowServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _SlowHandler)
+        self.lock = threading.Lock()
+        self.active = 0
+        self.max_active = 0
+        self.start_times: list[float] = []
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{int(self.server_address[1])}"
+
+
+class _SlowHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802
+        server = cast_server(self.server)
+        with server.lock:
+            server.active += 1
+            server.max_active = max(server.max_active, server.active)
+            server.start_times.append(time.monotonic())
+        try:
+            time.sleep(1.2)
+            body = json.dumps({"total_papers": 10, "confirmed_findings": 2}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        finally:
+            with server.lock:
+                server.active -= 1
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+
+def cast_server(raw: Any) -> _SlowServer:
+    assert isinstance(raw, _SlowServer)
+    return raw
+
+
+def test_multi_process_slow_requests_never_overlap(
+    tmp_path: Path,
+) -> None:
+    server = _SlowServer()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    db_path = tmp_path / "index.db"
+    init_conn = db.open_db(db_path)
+    assert init_conn is not None
+    init_conn.close()
+    worker = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from audit_science import db\n"
+        "from audit_science.rpc import RpcClient\n"
+        "conn = db.open_db(Path(sys.argv[1]))\n"
+        "assert conn is not None\n"
+        "try:\n"
+        "    stats = RpcClient(conn, base_url=sys.argv[2]).get_stats_overview()\n"
+        "    assert stats.total_papers == 10\n"
+        "finally:\n"
+        "    conn.close()\n"
+    )
+    env = _subprocess_env(db_path, server.base_url)
+    try:
+        processes = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker, str(db_path), server.base_url],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            for _ in range(3)
+        ]
+        for process in processes:
+            _stdout, stderr = process.communicate(timeout=40)
+            assert process.returncode == 0, stderr
+            assert "database is locked" not in stderr.lower()
+        assert server.max_active == 1
+        times = sorted(server.start_times)
+        assert len(times) == 3
+        assert times[1] - times[0] >= 0.95
+        assert times[2] - times[1] >= 0.95
+        assert (tmp_path / "index.db.lock").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
