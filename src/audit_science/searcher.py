@@ -21,6 +21,11 @@ def build_fts_query(query: str) -> str | None:
     return " AND ".join(quoted)
 
 
+def _escape_like(value: str) -> str:
+    """Escape SQLite LIKE metacharacters for use with ESCAPE '\\'."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def search_findings(
     conn: sqlite3.Connection,
     *,
@@ -65,11 +70,11 @@ def search_findings(
         where_clauses.append("LOWER(f.severity) = ?")
         params.append(severity.strip().lower())
     if field is not None and field != "":
-        where_clauses.append("LOWER(p.field) LIKE '%' || LOWER(?) || '%'")
-        params.append(field)
+        where_clauses.append("LOWER(p.field) LIKE '%' || LOWER(?) || '%' ESCAPE '\\'")
+        params.append(_escape_like(field))
     if journal is not None and journal != "":
-        where_clauses.append("LOWER(p.journal) LIKE '%' || LOWER(?) || '%'")
-        params.append(journal)
+        where_clauses.append("LOWER(p.journal) LIKE '%' || LOWER(?) || '%' ESCAPE '\\'")
+        params.append(_escape_like(journal))
     if year is not None:
         where_clauses.append("p.year = ?")
         params.append(year)
@@ -122,6 +127,8 @@ def search_findings(
     return {
         "ok": True,
         **fields,
+        "untrusted_external_data": True,
+        "safety_note": config.SAFETY_NOTE,
         "query": query,
         "filters": {
             "severity": severity,

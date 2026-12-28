@@ -196,6 +196,8 @@ def check_identifiers(
     payload: dict[str, Any] = {
         "ok": True,
         **fields,
+        "untrusted_external_data": True,
+        "safety_note": config.SAFETY_NOTE,
         "summary": {
             "total_checked": len(merged),
             "hits_count": len(hits),

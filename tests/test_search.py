@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from audit_science import cli
+from audit_science import cli, config
 
 
 def _run_search(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, Any], str]:
@@ -28,6 +28,8 @@ def test_search_special_characters_and_fts(
         assert payload["freshness"] == "fresh"
         assert payload["stale_index"] is False
         assert payload["scope_note"]
+        assert payload["untrusted_external_data"] is True
+        assert payload["safety_note"] == config.SAFETY_NOTE
         assert payload["query"] == query
         for result in payload["results"]:
             assert result["finding_url"].startswith("https://audit.science/finding/")
@@ -77,6 +79,38 @@ def test_search_filters_and_sort(synced_index: Path, capsys: pytest.CaptureFixtu
     exit_code, payload, _ = _run_search(capsys, "--limit", "0")
     assert exit_code == 2
     assert payload["error"] == "invalid_arguments"
+
+
+def test_search_like_wildcards_are_literal(
+    synced_index: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    exit_code, payload, stderr = _run_search(capsys, "--field", "%")
+    assert exit_code == 0
+    assert stderr == ""
+    assert payload["results"] == []
+    assert payload["count"] == 0
+
+    # Only materials_science contains a literal underscore; wildcard expansion
+    # would return every active finding instead.
+    exit_code, payload, _ = _run_search(capsys, "--field", "_")
+    assert exit_code == 0
+    assert [item["id"] for item in payload["results"]] == [9113]
+    assert payload["count"] == 1
+
+    for flag, value in (("--journal", "%"), ("--journal", "_")):
+        exit_code, payload, stderr = _run_search(capsys, flag, value)
+        assert exit_code == 0
+        assert stderr == ""
+        assert payload["results"] == []
+        assert payload["count"] == 0
+
+    exit_code, payload, _ = _run_search(capsys, "--field", "oncol")
+    assert exit_code == 0
+    assert [item["id"] for item in payload["results"]] == [9114]
+
+    exit_code, payload, _ = _run_search(capsys, "--journal", "nature")
+    assert exit_code == 0
+    assert {item["id"] for item in payload["results"]} == {9113, 9114}
 
 
 def test_search_excludes_tombstoned_findings(

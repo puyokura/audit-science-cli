@@ -56,6 +56,8 @@ def test_check_three_layer_output_and_verbose(
     assert payload["stale_index"] is False
     assert isinstance(payload["index_age_hours"], float)
     assert payload["scope_note"] == config.SCOPE_NOTE
+    assert payload["untrusted_external_data"] is True
+    assert payload["safety_note"] == config.SAFETY_NOTE
     assert payload["summary"] == {
         "total_checked": 5,
         "hits_count": 3,
@@ -117,6 +119,8 @@ def test_check_three_layer_output_and_verbose(
         "10.1000/none.0001",
     )
     assert exit_code == 0
+    assert verbose_payload["untrusted_external_data"] is True
+    assert verbose_payload["safety_note"] == config.SAFETY_NOTE
     assert len(verbose_payload["results"]) == 5
     statuses = [item["status"] for item in verbose_payload["results"]]
     assert statuses.count("finding_present") == 3
