@@ -306,7 +306,7 @@ def test_sync_count_drop_guard_and_force(
         conn.close()
 
 
-def test_sync_exact_twenty_percent_drop_is_blocked(
+def test_sync_twenty_five_percent_drop_is_blocked(
     synced_index: Path,
     audit_server: Any,
     fixture_json: Callable[[str], Any],
@@ -585,7 +585,7 @@ def test_sync_total_pages_increases_and_empty_page_stops(
     assert len(list_requests) == 2
 
 
-@pytest.mark.parametrize(("previous_n", "next_n"), [(10, 8), (7, 5)])
+@pytest.mark.parametrize(("previous_n", "next_n"), [(7, 5)])
 def test_sync_twenty_percent_drop_boundaries_abort_and_force(
     db_env: Path,
     audit_server: Any,
@@ -614,6 +614,30 @@ def test_sync_twenty_percent_drop_boundaries_abort_and_force(
     assert forced["counts"]["local_active_total"] == next_n
     assert forced["counts"]["updated"] == next_n
     assert forced["counts"]["newly_tombstoned"] == previous_n - next_n
+
+
+@pytest.mark.parametrize(("previous_n", "next_n"), [(10, 8), (5, 4)])
+def test_sync_exact_twenty_percent_drop_is_allowed(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    previous_n: int,
+    next_n: int,
+) -> None:
+    _set_base_url(monkeypatch, audit_server)
+    items = _unique_items(fixture_json, previous_n)
+    _configure_routes(audit_server, fixture_json, pages=[_page(items, total=previous_n)])
+    seed_result = _sync_direct(db_env)
+    assert seed_result["counts"]["local_active_total"] == previous_n
+
+    drop_page = _page(items[:next_n], total=next_n)
+    _configure_routes(audit_server, fixture_json, pages=[drop_page])
+    result = _sync_direct(db_env)
+    assert result["counts"]["local_active_total"] == next_n
+    assert result["counts"]["newly_tombstoned"] == previous_n - next_n
+    assert _active_finding_count(db_env) == next_n
 
 
 def test_sync_removes_orphan_papers_and_counts_tombstone_revival_as_updated(

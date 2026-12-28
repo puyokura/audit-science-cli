@@ -169,15 +169,14 @@ def sync_index(
     previous_state = db.get_sync_state(conn)
     previous_active = previous_state.local_active_total
     fetched_count = len(fetched_by_id)
+    drop_threshold_percent = int(round(config.SYNC_DROP_THRESHOLD_RATIO * 100))
     if not force:
         if (
             upstream_public_total > 0
-            and fetched_count < int(upstream_public_total * config.SYNC_DROP_THRESHOLD_RATIO)
+            and fetched_count * 100 < upstream_public_total * drop_threshold_percent
         ) or (upstream_public_total == 0 and fetched_count == 0):
             raise SyncIncompleteError(upstream_public_total, fetched_count)
-        if previous_active > 0 and fetched_count <= int(
-            previous_active * config.SYNC_DROP_THRESHOLD_RATIO
-        ):
+        if previous_active > 0 and fetched_count * 100 < previous_active * drop_threshold_percent:
             raise SyncCountDropError(previous_active, fetched_count)
 
     sync_finished_at = config.utc_now_iso()
