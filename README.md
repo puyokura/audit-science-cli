@@ -64,6 +64,8 @@ audit-science search --journal Nature --year 2020
 
 `search` は Web 接続せず、ローカル FTS5 索引だけを使います。`--sort` は `relevance`、`newest`、`citations` から選びます。`--limit` の既定値は 20、上限は 100 です。
 
+クエリ文字列を省略した場合は絞り込み条件のみで検索します。`search ""` や `search "   "` のように空文字・空白のみのクエリを明示した場合は `invalid_arguments`（終了コード 2）になります。
+
 `--field` と `--journal` は大文字小文字を無視した部分一致で、`%` や `_` はワイルドカードではなくリテラル文字として扱います。`--year` は 1800〜2200 の整数を受け付け、範囲外は `invalid_arguments`（終了コード 2）です。`--limit` は 1 未満だとエラーになり、100 を超える指定は 100 に切り詰められます。
 
 FTS5 の tokenizer は `unicode61` 固定です。英語など空白区切りの語は検索できますが、日本語のような空白なし言語の部分文字列検索は対象外です。

@@ -230,6 +230,8 @@ def parse_finding_item(item: Any) -> FindingRecord:
     if not isinstance(item, dict):
         raise SchemaChangedError("findings.list item must be an object")
     finding_id = _require_int(item.get("id"), "items[].id")
+    if finding_id < 1:
+        raise SchemaChangedError("items[].id must be at least 1")
     title = _require_str(item.get("title"), "items[].title")
     paper_title = _require_str(item.get("paper_title"), "items[].paper_title")
 
@@ -479,6 +481,8 @@ class RpcClient:
         if not isinstance(finding, dict):
             raise SchemaChangedError("findings.get response is missing finding object")
         returned_id = _require_int(finding.get("id"), "finding.id")
+        if returned_id < 1:
+            raise SchemaChangedError("finding.id must be at least 1")
         _require_str(finding.get("title"), "finding.title")
         if returned_id != finding_id:
             raise SchemaChangedError(

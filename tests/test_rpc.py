@@ -517,3 +517,32 @@ def test_parse_finding_item_normalizes_created_at() -> None:
     assert seconds.created_at == "2026-12-01T00:00:00.000000Z"
     with pytest.raises(SchemaChangedError):
         parse_finding_item(dict(base, created_at="not-a-timestamp"))
+
+
+@pytest.mark.parametrize("bad_id", [0, -1])
+def test_finding_id_below_one_rejected(
+    audit_server: ScriptedServer,
+    tmp_path: Path,
+    fast_config: None,
+    bad_id: int,
+) -> None:
+    item: dict[str, Any] = {
+        "id": bad_id,
+        "title": "title",
+        "paper_title": "paper",
+        "paper_id": "PMC1234567",
+    }
+    with pytest.raises(SchemaChangedError):
+        parse_finding_item(item)
+
+    audit_server.add_route("/rpc/findings.get", {"finding": {"id": bad_id, "title": "t"}})
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url=audit_server.base_url)
+        with pytest.raises(SchemaChangedError):
+            client.get_finding(bad_id)
+        with pytest.raises(SchemaChangedError):
+            client.get_finding(1)
+    finally:
+        conn.close()

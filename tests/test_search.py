@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from audit_science import cli, config
+from audit_science import cli, config, db, searcher
 
 
 def _run_search(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, Any], str]:
@@ -154,3 +154,30 @@ def test_search_whitespace_filters_are_ignored(
         assert exit_code == 0
         assert stderr == ""
         assert {item["id"] for item in payload["results"]} == {9113, 9114, 9115, 9116}
+
+
+@pytest.mark.parametrize("query", ["", "   ", "\t \n"])
+def test_search_blank_query_cli_returns_invalid_arguments(
+    synced_index: Path,
+    capsys: pytest.CaptureFixture[str],
+    query: str,
+) -> None:
+    exit_code, payload, stderr = _run_search(capsys, query)
+    assert exit_code == 2
+    assert payload["ok"] is False
+    assert payload["error"] == "invalid_arguments"
+    assert stderr == ""
+
+
+@pytest.mark.parametrize("query", ["", "   ", "\t \n"])
+def test_search_blank_query_direct_call_raises_value_error(
+    synced_index: Path,
+    query: str,
+) -> None:
+    conn = db.open_db(synced_index)
+    assert conn is not None
+    try:
+        with pytest.raises(ValueError):
+            searcher.search_findings(conn, query=query)
+    finally:
+        conn.close()

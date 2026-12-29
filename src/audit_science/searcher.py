@@ -39,6 +39,8 @@ def search_findings(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Search active findings using local FTS5 and structured filters."""
+    if query is not None and query.strip() == "":
+        raise ValueError("query must not be empty or whitespace-only")
     state, fields = freshness_fields(conn, now=now)
     if not db.is_index_ready(state):
         raise IndexNotReadyError("Local index has not been synced yet.")

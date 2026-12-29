@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -319,3 +321,151 @@ def test_keyboard_interrupt_returns_single_json(
     assert payload["hint"]
     assert payload["details"] == {}
     assert captured.err == ""
+
+
+class _BrokenPipeStdout:
+    """Stdout stub raising BrokenPipeError on write or on flush."""
+
+    def __init__(self, *, fail_on_flush: bool = False) -> None:
+        self.fail_on_flush = fail_on_flush
+
+    def write(self, text: str) -> int:
+        if not self.fail_on_flush:
+            raise BrokenPipeError(32, "Broken pipe")
+        return len(text)
+
+    def flush(self) -> None:
+        raise BrokenPipeError(32, "Broken pipe")
+
+    def fileno(self) -> int:
+        raise io.UnsupportedOperation("no fileno")
+
+
+@pytest.mark.parametrize("fail_on_flush", [False, True])
+@pytest.mark.parametrize("argv", [["status"], ["unknown-command"]])
+def test_broken_pipe_on_stdout_returns_nonzero_without_reraising(
+    db_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fail_on_flush: bool,
+    argv: list[str],
+) -> None:
+    broken = _BrokenPipeStdout(fail_on_flush=fail_on_flush)
+    monkeypatch.setattr(sys, "stdout", broken)
+    exit_code = cli.main(argv)
+    assert exit_code != 0
+    assert sys.stdout is not broken
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipe inheritance")
+def test_broken_pipe_closed_pipe_subprocess_exits_quietly(tmp_path: Path) -> None:
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    env = dict(os.environ)
+    env["AUDIT_SCIENCE_DB_PATH"] = str(tmp_path / "index.db")
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = (
+        src_dir + os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else src_dir
+    )
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from audit_science.cli import main; sys.exit(main(['status']))",
+            ],
+            stdout=write_fd,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    finally:
+        os.close(write_fd)
+    _, stderr_bytes = proc.communicate(timeout=15)
+    assert proc.returncode != 0
+    assert proc.returncode != 120
+    assert stderr_bytes is not None
+    assert b"Traceback" not in stderr_bytes
+    assert b"Exception ignored" not in stderr_bytes
+
+
+@pytest.mark.parametrize("value", [None, "", "   ", "relative/dir", "  relative/dir  "])
+def test_xdg_data_home_invalid_falls_back_to_default(
+    monkeypatch: pytest.MonkeyPatch,
+    value: str | None,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("AUDIT_SCIENCE_DB_PATH", raising=False)
+    if value is None:
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    else:
+        monkeypatch.setenv("XDG_DATA_HOME", value)
+    expected = Path.home() / ".local" / "share" / "audit-science" / "index.db"
+    assert config.get_db_path() == expected
+
+
+def test_xdg_data_home_absolute_is_used(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("AUDIT_SCIENCE_DB_PATH", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    assert config.get_db_path() == tmp_path / "audit-science" / "index.db"
+
+
+@pytest.mark.parametrize("value", [None, "", "   ", "relative/dir"])
+def test_local_app_data_invalid_falls_back_to_default(
+    monkeypatch: pytest.MonkeyPatch,
+    value: str | None,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("AUDIT_SCIENCE_DB_PATH", raising=False)
+    if value is None:
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    else:
+        monkeypatch.setenv("LOCALAPPDATA", value)
+    expected = Path.home() / "AppData" / "Local" / "audit-science" / "index.db"
+    assert config.get_db_path() == expected
+
+
+def test_local_app_data_absolute_is_used(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("AUDIT_SCIENCE_DB_PATH", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert config.get_db_path() == tmp_path / "audit-science" / "index.db"
+
+
+@pytest.mark.parametrize("query", ["", "   ", "\t\n"])
+def test_search_empty_query_returns_invalid_arguments(
+    synced_index: Path,
+    audit_server: Any,
+    capsys: pytest.CaptureFixture[str],
+    query: str,
+) -> None:
+    before = len(audit_server.requests)
+    assert cli.main(["search", query]) == 2
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["ok"] is False
+    assert payload["error"] == "invalid_arguments"
+    assert captured.err == ""
+    assert len(audit_server.requests) == before
+
+
+@pytest.mark.parametrize("query", ["", "   "])
+def test_search_empty_query_unsynced_still_invalid_arguments(
+    db_env: Path,
+    capsys: pytest.CaptureFixture[str],
+    query: str,
+) -> None:
+    assert cli.main(["search", query]) == 2
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["ok"] is False
+    assert payload["error"] == "invalid_arguments"
+    assert captured.err == ""
+    assert not db_env.exists()

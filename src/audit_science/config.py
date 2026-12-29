@@ -48,19 +48,30 @@ def get_base_url() -> str:
     return (value or BASE_URL).rstrip("/")
 
 
+def _absolute_env_dir(value: str | None) -> Path | None:
+    text = value.strip() if value is not None else ""
+    if not text:
+        return None
+    try:
+        path = Path(text).expanduser()
+    except RuntimeError:
+        return None
+    return path if path.is_absolute() else None
+
+
 def get_db_path() -> Path:
     """Resolve the SQLite index path for the current platform."""
     override = os.environ.get("AUDIT_SCIENCE_DB_PATH")
     if override and override.strip():
         return Path(override).expanduser()
     if sys.platform == "win32":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        base = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+        base = _absolute_env_dir(os.environ.get("LOCALAPPDATA")) or (
+            Path.home() / "AppData" / "Local"
+        )
         return base / "audit-science" / "index.db"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "audit-science" / "index.db"
-    xdg_data_home = os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg_data_home) if xdg_data_home else Path.home() / ".local" / "share"
+    base = _absolute_env_dir(os.environ.get("XDG_DATA_HOME")) or (Path.home() / ".local" / "share")
     return base / "audit-science" / "index.db"
 
 

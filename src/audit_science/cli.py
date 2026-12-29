@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from collections.abc import Sequence
 from typing import Any, NoReturn
@@ -53,7 +54,7 @@ class JsonArgumentParser(argparse.ArgumentParser):
 
 
 def _emit(payload: dict[str, Any]) -> None:
-    print(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+    print(json.dumps(payload, ensure_ascii=False, allow_nan=False), flush=True)
 
 
 def _error_payload(
@@ -209,6 +210,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
+    if args.query is not None and args.query.strip() == "":
+        raise CliUsageError("query must not be empty or whitespace-only")
     limit = int(args.limit)
     if limit < 1:
         raise CliUsageError("--limit must be at least 1")
@@ -445,7 +448,24 @@ def _handle_exception(exc: Exception) -> int:
     return 1
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _silence_broken_stdout() -> None:
+    try:
+        devnull = open(os.devnull, "w", encoding="utf-8")
+    except OSError:
+        return
+    try:
+        stdout_fd = sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        stdout_fd = -1
+    if stdout_fd >= 0:
+        try:
+            os.dup2(devnull.fileno(), stdout_fd)
+        except OSError:
+            pass
+    sys.stdout = devnull
+
+
+def _run_main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
@@ -468,6 +488,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if command == "status":
             return _cmd_status()
         raise CliUsageError(f"Unknown command: {command}")
+    except BrokenPipeError:
+        raise
     except KeyboardInterrupt as exc:
         _emit_error(
             "interrupted",
@@ -478,6 +500,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     except Exception as exc:
         return _handle_exception(exc)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return _run_main(argv)
+    except BrokenPipeError:
+        _silence_broken_stdout()
+        return 1
 
 
 if __name__ == "__main__":
