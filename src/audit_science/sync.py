@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
-import sys
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 
-from . import config, db
+from . import config, db, output
 from .models import FindingRecord
 from .rpc import RpcClient, SchemaChangedError
 
@@ -110,23 +111,28 @@ def _upsert_records(
 
     # Aggregate metadata within this snapshot only, then overwrite papers rows so
     # values and flags cleared upstream do not survive from previous syncs.
-    for paper_key, group in records_by_paper.items():
+    for paper_key, group in sorted(records_by_paper.items()):
+        ordered_group = sorted(group, key=lambda r: r.id)
         conn.execute(
             paper_sql,
             (
                 paper_key,
-                _first_non_empty([r.pmcid for r in group if r.pmcid is not None]) or None,
-                _first_non_empty([r.doi_normalized for r in group if r.doi_normalized is not None])
+                _first_non_empty([r.pmcid for r in ordered_group if r.pmcid is not None]) or None,
+                _first_non_empty(
+                    [r.doi_normalized for r in ordered_group if r.doi_normalized is not None]
+                )
                 or None,
-                _first_non_empty([r.paper_title for r in group]),
-                _first_non_empty([r.journal for r in group]),
-                _first_non_empty([r.field for r in group]),
-                _first_non_null_int([r.year for r in group]),
-                _first_non_null_int([r.citations for r in group]),
-                int(any(r.has_correction for r in group)),
-                int(any(r.has_expression_of_concern for r in group)),
-                int(any(r.is_retracted for r in group)),
-                _first_non_empty([r.pubpeer_url for r in group if r.pubpeer_url is not None])
+                _first_non_empty([r.paper_title for r in ordered_group]),
+                _first_non_empty([r.journal for r in ordered_group]),
+                _first_non_empty([r.field for r in ordered_group]),
+                _first_non_null_int([r.year for r in ordered_group]),
+                _first_non_null_int([r.citations for r in ordered_group]),
+                int(any(r.has_correction for r in ordered_group)),
+                int(any(r.has_expression_of_concern for r in ordered_group)),
+                int(any(r.is_retracted for r in ordered_group)),
+                _first_non_empty(
+                    [r.pubpeer_url for r in ordered_group if r.pubpeer_url is not None]
+                )
                 or None,
                 fetched_at,
                 fetched_at,
@@ -169,7 +175,8 @@ def sync_index(
     else:
 
         def _default_progress(message: str) -> None:
-            print(message, file=sys.stderr)
+            with contextlib.suppress(Exception):
+                output.safe_stderr_write(message + "\n")
 
         progress_func = _default_progress
 
@@ -229,14 +236,14 @@ def sync_index(
         if existing_started_at is not None:
             try:
                 existing_started_dt = config.parse_utc_iso(existing_started_at)
-                sync_started_dt = config.parse_utc_iso(sync_started_at)
             except ValueError as exc:
-                conn.rollback()
                 raise db.IndexSchemaError(
                     "sync_state.last_sync_started_at is not a valid ISO-8601 timestamp"
                 ) from exc
-            if existing_started_dt > sync_started_dt:
-                conn.rollback()
+            sync_started_dt = config.parse_utc_iso(sync_started_at)
+            future_limit = sync_started_dt + timedelta(seconds=config.SYNC_START_FUTURE_SKEW_SEC)
+            is_anomalous_future = existing_started_dt > future_limit
+            if not force and not is_anomalous_future and existing_started_dt > sync_started_dt:
                 raise SyncStaleError(existing_started_at, sync_started_at)
 
         existing_ids = {int(row[0]) for row in conn.execute("SELECT id FROM findings").fetchall()}
@@ -323,7 +330,15 @@ def sync_index(
             ),
         )
         conn.commit()
-    except Exception:
+    except sqlite3.OperationalError as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        raise db.IndexAccessError(f"Cannot apply sync to index database: {exc}") from exc
+    except sqlite3.DatabaseError as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        raise db.IndexSchemaError(f"Index database error during sync: {exc}") from exc
+    except BaseException:
         if conn.in_transaction:
             conn.rollback()
         raise

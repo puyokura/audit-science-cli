@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import threading
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from audit_science import cli, config, db
+from audit_science import cli, config, db, output
 from audit_science.models import FindingRecord, FindingsPage, StatsOverview
 from audit_science.rpc import RpcClient, parse_finding_item
 from audit_science.sync import (
@@ -987,11 +989,12 @@ def test_sync_stale_check_compares_parsed_utc_instants(
     conn = db.open_db(db_env)
     assert conn is not None
     try:
-        # 2026-12-28T18:45:00-05:00 is 23:45Z, which is NEWER than 23:30Z even though
-        # naive string comparison ("18:45" < "23:30") would treat it as older.
+        # 2026-12-28T18:33:00-05:00 is 23:33Z (180s ahead, within future skew),
+        # which is NEWER than 23:30Z even though naive string comparison
+        # ("18:33" < "23:30") would treat it as older.
         conn.execute(
             "UPDATE sync_state SET last_sync_started_at = ? WHERE singleton = 1",
-            ("2026-12-28T18:45:00-05:00",),
+            ("2026-12-28T18:33:00-05:00",),
         )
         conn.commit()
     finally:
@@ -999,14 +1002,34 @@ def test_sync_stale_check_compares_parsed_utc_instants(
 
     monkeypatch.setattr(config, "utc_now_iso", lambda: "2026-12-28T23:30:00Z")
     with pytest.raises(SyncStaleError) as exc_info:
-        _sync_direct(db_env, force=True, client=_StaticListClient(records[:2]))
+        _sync_direct(db_env, force=False, client=_StaticListClient(records))
     assert str(exc_info.value)
+
+    # force=True bypasses this stale rejection and overwrites with the sync start.
+    forced = _sync_direct(db_env, force=True, client=_StaticListClient(records))
+    assert forced["ok"] is True
+    assert forced["snapshot_as_of"] == "2026-12-28T23:30:00Z"
+
+    # Note: forced sync above overwrote last_sync_started_at, so re-verify the
+    # rejected state on a fresh row below.
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE sync_state SET last_sync_started_at = ? WHERE singleton = 1",
+            ("2026-12-28T18:33:00-05:00",),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(SyncStaleError):
+        _sync_direct(db_env, force=False, client=_StaticListClient(records))
 
     conn = db.open_db(db_env)
     assert conn is not None
     try:
         state = db.get_sync_state(conn)
-        assert state.last_sync_started_at == "2026-12-28T18:45:00-05:00"
+        assert state.last_sync_started_at == "2026-12-28T18:33:00-05:00"
         assert state.local_active_total == 3
         active_ids = {
             int(row[0])
@@ -1031,7 +1054,7 @@ def test_sync_stale_check_compares_parsed_utc_instants(
     finally:
         conn.close()
 
-    applied = _sync_direct(db_env, force=True, client=_StaticListClient(records[:2]))
+    applied = _sync_direct(db_env, force=False, client=_StaticListClient(records))
     assert applied["ok"] is True
     assert applied["snapshot_as_of"] == "2026-12-28T23:30:00Z"
 
@@ -1046,7 +1069,7 @@ def test_sync_stale_check_compares_parsed_utc_instants(
         conn.commit()
     finally:
         conn.close()
-    same_instant = _sync_direct(db_env, force=True, client=_StaticListClient(records[:2]))
+    same_instant = _sync_direct(db_env, force=False, client=_StaticListClient(records))
     assert same_instant["ok"] is True
 
 
@@ -1228,3 +1251,452 @@ def test_sync_rejects_corrupted_last_sync_timestamp_as_invalid_index(
     exit_code, payload, _ = _run_sync(capsys)
     assert exit_code == 1
     assert payload["error"] == "invalid_index"
+
+
+def _sync_state_row(conn: sqlite3.Connection) -> tuple[Any, ...] | None:
+    row = conn.execute(
+        "SELECT last_sync_started_at, last_sync_finished_at, local_active_total, "
+        "local_tombstoned_total FROM sync_state WHERE singleton = 1"
+    ).fetchone()
+    return tuple(row) if row is not None else None
+
+
+def test_sync_recovers_far_future_last_sync_started_at_without_force(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+) -> None:
+    records = [parse_finding_item(item) for item in _unique_items(fixture_json, 6)]
+    seeded = _sync_direct(db_env, client=_StaticListClient(records))
+    assert seeded["ok"] is True
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE sync_state SET last_sync_started_at = '2999-01-01T00:00:00Z' "
+            "WHERE singleton = 1"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    result = _sync_direct(db_env, client=_StaticListClient(records[:5]), force=False)
+    assert result["ok"] is True
+    assert result["snapshot_as_of"] != "2999-01-01T00:00:00Z"
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        state = db.get_sync_state(conn)
+        assert state.last_sync_started_at == result["snapshot_as_of"]
+        assert state.snapshot_as_of == result["snapshot_as_of"]
+        assert state.local_active_total == 5
+    finally:
+        conn.close()
+
+
+def test_sync_force_bypasses_stale_but_preserves_corrupted_timestamp_error(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [parse_finding_item(item) for item in _unique_items(fixture_json, 6)]
+    _sync_direct(db_env, client=_StaticListClient(records))
+
+    monkeypatch.setattr(config, "utc_now_iso", lambda: "2026-12-28T23:30:00Z")
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE sync_state SET last_sync_started_at = '2026-12-28T23:33:00Z' "
+            "WHERE singleton = 1"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Within-skew newer existing start time is stale without force.
+    with pytest.raises(SyncStaleError):
+        _sync_direct(db_env, force=False, client=_StaticListClient(records[:5]))
+    assert _active_finding_count(db_env) == 6
+
+    # force=True bypasses the stale check and overwrites with the current sync start.
+    forced = _sync_direct(db_env, force=True, client=_StaticListClient(records[:5]))
+    assert forced["ok"] is True
+    assert forced["snapshot_as_of"] == "2026-12-28T23:30:00Z"
+    assert _active_finding_count(db_env) == 5
+
+    # Corrupted timestamps remain IndexSchemaError even with force=True.
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE sync_state SET last_sync_started_at = 'broken-timestamp' WHERE singleton = 1"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(db.IndexSchemaError):
+        _sync_direct(db_env, force=True, client=_StaticListClient(records[:5]))
+
+
+def test_sync_keyboard_interrupt_rolls_back_transaction(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import audit_science.sync as sync_module
+
+    initial_records = [parse_finding_item(item) for item in _unique_items(fixture_json, 4)]
+    _sync_direct(db_env, client=_StaticListClient(initial_records))
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        before_findings = conn.execute(
+            "SELECT id, paper_key, title, tombstoned_at FROM findings ORDER BY id"
+        ).fetchall()
+        before_papers = conn.execute(
+            "SELECT paper_key, title, citations FROM papers ORDER BY paper_key"
+        ).fetchall()
+        before_state = _sync_state_row(conn)
+        conn.commit()
+
+        original_upsert = sync_module._upsert_records
+
+        def interrupting_upsert(
+            c: sqlite3.Connection,
+            records: list[FindingRecord],
+            fetched_at: str,
+        ) -> None:
+            # Write part of the new snapshot inside the open transaction first.
+            original_upsert(c, records[:2], fetched_at)
+            assert c.in_transaction
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(sync_module, "_upsert_records", interrupting_upsert)
+        raw_items = [
+            dict(item, paper_title="Changed during interrupted sync")
+            for item in _unique_items(fixture_json, 4)
+        ]
+        new_records = [parse_finding_item(item) for item in raw_items]
+        with pytest.raises(KeyboardInterrupt):
+            sync_index(
+                conn,
+                client=_StaticListClient(new_records),
+                progress=lambda _: None,
+            )
+        assert conn.in_transaction is False
+
+        after_findings = conn.execute(
+            "SELECT id, paper_key, title, tombstoned_at FROM findings ORDER BY id"
+        ).fetchall()
+        after_papers = conn.execute(
+            "SELECT paper_key, title, citations FROM papers ORDER BY paper_key"
+        ).fetchall()
+        assert [tuple(r) for r in after_findings] == [tuple(r) for r in before_findings]
+        assert [tuple(r) for r in after_papers] == [tuple(r) for r in before_papers]
+        assert _sync_state_row(conn) == before_state
+    finally:
+        conn.close()
+
+
+def test_sync_trigger_integrity_error_maps_to_index_schema_error(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", "http://127.0.0.1:9")
+    records = [parse_finding_item(item) for item in _unique_items(fixture_json, 3)]
+    _sync_direct(db_env, client=_StaticListClient(records))
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "CREATE TRIGGER extra_abort_trigger AFTER INSERT ON findings "
+            "BEGIN SELECT RAISE(ABORT, 'boom'); END"
+        )
+        conn.commit()
+        before_state = _sync_state_row(conn)
+
+        new_records = [parse_finding_item(item) for item in _unique_items(fixture_json, 4)]
+        with pytest.raises(db.IndexSchemaError) as exc_info:
+            sync_index(conn, client=_StaticListClient(new_records), progress=lambda _: None)
+        assert isinstance(exc_info.value.__cause__, sqlite3.IntegrityError)
+        assert conn.in_transaction is False
+        assert _sync_state_row(conn) == before_state
+        assert int(conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]) == 3
+    finally:
+        conn.close()
+
+    # CLI must classify it as invalid_index, not unexpected_error. Inject the trigger
+    # on the CLI's connection right before fetching items (after open_db schema checks).
+    holder: dict[str, sqlite3.Connection] = {}
+    original_open_db = db.open_db
+
+    def capture_open_db(*args: Any, **kwargs: Any) -> sqlite3.Connection | None:
+        opened = original_open_db(*args, **kwargs)
+        if opened is not None and "conn" not in holder:
+            holder["conn"] = opened
+        return opened
+
+    def on_list() -> None:
+        holder["conn"].execute(
+            "CREATE TRIGGER cli_extra_abort_trigger AFTER INSERT ON findings "
+            "BEGIN SELECT RAISE(ABORT, 'boom'); END"
+        )
+        holder["conn"].commit()
+
+    cli_records = [parse_finding_item(item) for item in _unique_items(fixture_json, 4)]
+
+    def fake_client(*args: Any, **kwargs: Any) -> _StaticListClient:
+        return _StaticListClient(cli_records, on_list=on_list)
+
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(db, "open_db", capture_open_db)
+        patcher.setattr(cli, "RpcClient", fake_client)
+        exit_code, payload, _ = _run_sync(capsys)
+    assert exit_code == 1
+    assert payload["error"] == "invalid_index"
+
+
+def test_sync_trigger_operational_error_maps_to_index_access_error(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+) -> None:
+    records = [parse_finding_item(item) for item in _unique_items(fixture_json, 3)]
+    _sync_direct(db_env, client=_StaticListClient(records))
+
+    # Open once and create the broken trigger on this connection so a later
+    # db.open_db(create=True) schema rebuild does not replace the database first.
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute("CREATE TABLE extra_side_table (x TEXT)")
+        conn.execute(
+            "CREATE TRIGGER extra_missing_table_trigger AFTER INSERT ON findings "
+            "BEGIN INSERT INTO extra_side_table VALUES (new.id); END"
+        )
+        conn.commit()
+        conn.execute("DROP TABLE extra_side_table")
+        conn.commit()
+        before_state = _sync_state_row(conn)
+        new_records = [parse_finding_item(item) for item in _unique_items(fixture_json, 4)]
+        with pytest.raises(db.IndexAccessError) as exc_info:
+            sync_index(conn, client=_StaticListClient(new_records), progress=lambda _: None)
+        assert isinstance(exc_info.value.__cause__, sqlite3.OperationalError)
+        assert conn.in_transaction is False
+        assert _sync_state_row(conn) == before_state
+        assert int(conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]) == 3
+    finally:
+        conn.close()
+
+
+def _read_paper_metadata(db_path: Path, paper_key: str) -> tuple[Any, ...] | None:
+    conn = db.open_db(db_path)
+    assert conn is not None
+    try:
+        row = conn.execute(
+            "SELECT doi_normalized, title, journal, field, year, citations, "
+            "pubpeer_url, has_correction, has_expression_of_concern, is_retracted "
+            "FROM papers WHERE paper_key = ?",
+            (paper_key,),
+        ).fetchone()
+        return tuple(row) if row is not None else None
+    finally:
+        conn.close()
+
+
+def test_sync_paper_aggregation_is_deterministic_across_finding_order(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+) -> None:
+    base = fixture_json("findings_list_page1.json")["items"][1]
+    lower_id = dict(
+        base,
+        id=9701,
+        paper_id="PMC9999999",
+        paper_doi="10.1038/first-doi",
+        paper_title="",
+        journal_canonical="Journal A",
+        field_canonical="",
+        field="",
+        year=None,
+        citations=0,
+        pubpeer_url=None,
+        has_correction=False,
+        has_expression_of_concern=True,
+        is_retracted=False,
+    )
+    higher_id = dict(
+        base,
+        id=9702,
+        paper_id="PMC9999999",
+        paper_doi="10.1038/second-doi",
+        paper_title="Second Paper Title",
+        journal_canonical="Journal B",
+        field_canonical="genetics",
+        year=2020,
+        citations=88,
+        pubpeer_url="https://pubpeer.com/publications/ORDER",
+        has_correction=True,
+        has_expression_of_concern=False,
+        is_retracted=True,
+    )
+    rec_low = parse_finding_item(lower_id)
+    rec_high = parse_finding_item(higher_id)
+    assert rec_low.paper_key == rec_high.paper_key == "PMC9999999"
+
+    # Put higher id first on input so input-order-first would pick its values.
+    first_run = _sync_direct(
+        db_env,
+        client=_StaticListClient([rec_high, rec_low]),
+        force=True,
+    )
+    assert first_run["ok"] is True
+    meta_first = _read_paper_metadata(db_env, "PMC9999999")
+    assert meta_first == (
+        "10.1038/first-doi",
+        "Second Paper Title",
+        "Journal A",
+        "genetics",
+        2020,
+        0,
+        "https://pubpeer.com/publications/ORDER",
+        1,
+        1,
+        1,
+    )
+
+    second_run = _sync_direct(
+        db_env,
+        client=_StaticListClient([rec_low, rec_high]),
+        force=True,
+    )
+    assert second_run["ok"] is True
+    assert _read_paper_metadata(db_env, "PMC9999999") == meta_first
+
+
+class _BrokenStderr:
+    encoding = "cp932"
+
+    def write(self, text: str) -> int:
+        raise BrokenPipeError("closed stderr pipe")
+
+    def flush(self) -> None:
+        raise BrokenPipeError("closed stderr pipe")
+
+
+def test_sync_default_progress_survives_broken_stderr(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [parse_finding_item(item) for item in _unique_items(fixture_json, 2)]
+    calls: list[str] = []
+    original_safe_write = output.safe_stderr_write
+
+    def tracking_safe_write(text: str) -> None:
+        calls.append(text)
+        original_safe_write(text)
+
+    monkeypatch.setattr(output, "safe_stderr_write", tracking_safe_write)
+
+    # Broken pipe stderr must not abort sync when progress is omitted (default).
+    monkeypatch.setattr(sys, "stderr", _BrokenStderr())
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        result = sync_index(conn, client=_StaticListClient(records))
+    finally:
+        conn.close()
+    assert result["ok"] is True
+    assert calls and "Syncing page 1/1..." in "".join(calls)
+
+    # Missing stderr stream entirely (e.g. Windows pythonw) must also survive.
+    monkeypatch.setattr(sys, "stderr", None)
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        result_none = sync_index(conn, client=_StaticListClient(records))
+    finally:
+        conn.close()
+    assert result_none["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("offset_seconds", "should_apply"),
+    [
+        (config.SYNC_START_FUTURE_SKEW_SEC, False),
+        (config.SYNC_START_FUTURE_SKEW_SEC + 1.0, True),
+        (-10.0, True),
+    ],
+)
+def test_sync_future_skew_boundary(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+    monkeypatch: pytest.MonkeyPatch,
+    offset_seconds: float,
+    should_apply: bool,
+) -> None:
+    records = [parse_finding_item(item) for item in _unique_items(fixture_json, 4)]
+    _sync_direct(db_env, client=_StaticListClient(records))
+
+    monkeypatch.setattr(config, "utc_now_iso", lambda: "2026-12-28T23:30:00.000000Z")
+    existing_iso = config.iso_from_datetime(
+        config.parse_utc_iso("2026-12-28T23:30:00.000000Z") + timedelta(seconds=offset_seconds)
+    )
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE sync_state SET last_sync_started_at = ? WHERE singleton = 1",
+            (existing_iso,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    if should_apply:
+        result = _sync_direct(db_env, client=_StaticListClient(records), force=False)
+        assert result["ok"] is True
+    else:
+        with pytest.raises(SyncStaleError):
+            _sync_direct(db_env, client=_StaticListClient(records), force=False)
+
+
+def test_sync_default_progress_survives_unicode_error_and_stderr_none(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [parse_finding_item(item) for item in _unique_items(fixture_json, 2)]
+
+    class _UnicodeFailStream:
+        encoding = "cp932"
+
+        def write(self, text: str) -> int:
+            raise UnicodeEncodeError("cp932", text, 0, 1, "cannot encode")
+
+        def flush(self) -> None:
+            return None
+
+    monkeypatch.setattr(sys, "stderr", _UnicodeFailStream())
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        result = sync_index(conn, client=_StaticListClient(records))
+        assert result["ok"] is True
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(sys, "stderr", None)
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        result_none = sync_index(conn, client=_StaticListClient(records))
+        assert result_none["ok"] is True
+    finally:
+        conn.close()
