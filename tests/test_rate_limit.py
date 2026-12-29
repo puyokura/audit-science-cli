@@ -392,6 +392,25 @@ def test_http_request_lock_does_not_switch_to_temp_fallback(tmp_path: Path) -> N
         conn.close()
 
 
+def test_http_request_lock_timeout_is_index_access_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+
+        def _timeout(fd: int) -> None:
+            raise TimeoutError("Timed out waiting for file lock")
+
+        monkeypatch.setattr("audit_science.rate_limit._acquire_os_lock", _timeout)
+        with pytest.raises(db.IndexAccessError):
+            with http_request_lock(conn):
+                pytest.fail("lock body must not run after lock timeout")
+    finally:
+        conn.close()
+
+
 def test_in_memory_http_lock_path_is_deterministic_user_temp_lock() -> None:
     conn = sqlite3.connect(":memory:")
     try:
@@ -529,3 +548,229 @@ def test_win32_acquire_os_lock_times_out_on_persistent_contention(
             _acquire_os_lock(fd)
     finally:
         os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock")
+def test_posix_acquire_os_lock_times_out_when_other_fd_holds_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import fcntl
+
+    lock_file = tmp_path / "posix.lock"
+    holder_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    waiter_fd = os.open(str(lock_file), os.O_RDWR)
+    monkeypatch.setattr("audit_science.rate_limit.OS_LOCK_TIMEOUT_SEC", 0.16)
+    try:
+        fcntl.flock(holder_fd, fcntl.LOCK_EX)
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            _acquire_os_lock(waiter_fd)
+        elapsed = time.monotonic() - start
+        assert elapsed >= 0.15
+        assert elapsed < 2.0
+    finally:
+        fcntl.flock(holder_fd, fcntl.LOCK_UN)
+        os.close(holder_fd)
+        os.close(waiter_fd)
+
+    # Once released, the same fd acquires immediately.
+    reacquire_fd = os.open(str(lock_file), os.O_RDWR)
+    try:
+        _acquire_os_lock(reacquire_fd)
+    finally:
+        os.close(reacquire_fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock")
+def test_posix_acquire_os_lock_times_out_when_subprocess_holds_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    lock_file = tmp_path / "subproc.lock"
+    code = (
+        "import fcntl, sys, time\n"
+        "fd = open(sys.argv[1], 'w')\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "print('locked', flush=True)\n"
+        "time.sleep(5)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code, str(lock_file)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    waiter_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "locked"
+        monkeypatch.setattr("audit_science.rate_limit.OS_LOCK_TIMEOUT_SEC", 0.2)
+        with pytest.raises(TimeoutError):
+            _acquire_os_lock(waiter_fd)
+    finally:
+        os.close(waiter_fd)
+        proc.kill()
+        proc.wait(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock")
+@pytest.mark.parametrize("err_no", [errno.EINVAL, errno.EBADF, errno.ENOLCK])
+def test_posix_acquire_os_lock_raises_non_contention_immediately(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, err_no: int
+) -> None:
+    import fcntl
+
+    calls: list[int] = []
+
+    def fake_flock(fd: int, operation: int) -> None:
+        calls.append(operation)
+        raise _make_os_error(err_no)
+
+    monkeypatch.setattr(fcntl, "flock", fake_flock)
+    monkeypatch.setattr("audit_science.rate_limit.OS_LOCK_TIMEOUT_SEC", 0.2)
+    fd = os.open(str(tmp_path / "test.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        with pytest.raises(OSError) as exc_info:
+            _acquire_os_lock(fd)
+    finally:
+        os.close(fd)
+    assert exc_info.value.errno == err_no
+    assert len(calls) == 1
+    assert calls[0] == (fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock")
+@pytest.mark.parametrize("err_no", [errno.EACCES, errno.EAGAIN, errno.EDEADLK])
+def test_posix_acquire_os_lock_retries_contention_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, err_no: int
+) -> None:
+    import fcntl
+
+    operations: list[int] = []
+
+    def fake_flock(fd: int, operation: int) -> None:
+        operations.append(operation)
+        if len(operations) <= 2:
+            raise _make_os_error(err_no)
+
+    monkeypatch.setattr(fcntl, "flock", fake_flock)
+    fd = os.open(str(tmp_path / "test.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        _acquire_os_lock(fd)
+    finally:
+        os.close(fd)
+    assert operations == [fcntl.LOCK_EX | fcntl.LOCK_NB] * 3
+
+
+def test_record_circuit_open_does_not_shorten_existing_breaker(tmp_path: Path) -> None:
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        record_circuit_open(conn, 600.0, clock=lambda: 1_000.0)
+        record_circuit_open(conn, 10.0, clock=lambda: 1_001.0)
+        row = conn.execute(
+            "SELECT circuit_open_until, last_status_code FROM rate_limit_state WHERE singleton = 1"
+        ).fetchone()
+        assert row is not None
+        assert float(row[0]) == pytest.approx(1_600.0)
+        assert int(row[1]) == 429
+
+        # A longer breaker still extends the window.
+        record_circuit_open(conn, 900.0, clock=lambda: 1_010.0)
+        row = conn.execute(
+            "SELECT circuit_open_until FROM rate_limit_state WHERE singleton = 1"
+        ).fetchone()
+        assert row is not None
+        assert float(row[0]) == pytest.approx(1_910.0)
+
+        # Max-capped retry_after (3600s) is not shortened by a default 300s fallback.
+        record_circuit_open(conn, 3600.0, clock=lambda: 1_020.0)
+        record_circuit_open(conn, math.nan, clock=lambda: 1_021.0)
+        row = conn.execute(
+            "SELECT circuit_open_until FROM rate_limit_state WHERE singleton = 1"
+        ).fetchone()
+        assert row is not None
+        assert float(row[0]) == pytest.approx(1_020.0 + config.MAX_RETRY_AFTER_SEC)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("function_name", ["reserve_slot", "record_circuit_open"])
+def test_keyboard_interrupt_rolls_back_open_transaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    function_name: str,
+) -> None:
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        before = conn.execute(
+            "SELECT next_allowed_at, circuit_open_until, updated_at FROM rate_limit_state "
+            "WHERE singleton = 1"
+        ).fetchone()
+
+        def raise_interrupt() -> str:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(config, "utc_now_iso", raise_interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            if function_name == "reserve_slot":
+                reserve_slot(conn)
+            else:
+                record_circuit_open(conn, 60.0)
+        assert conn.in_transaction is False
+
+        monkeypatch.undo()
+        after = conn.execute(
+            "SELECT next_allowed_at, circuit_open_until, updated_at FROM rate_limit_state "
+            "WHERE singleton = 1"
+        ).fetchone()
+        assert before is not None and after is not None
+        assert tuple(after) == tuple(before)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("bad_value", ["broken", "NaN", "Infinity", "-inf", float("inf")])
+def test_reserve_slot_classifies_corrupted_rate_limit_values(
+    tmp_path: Path, bad_value: object
+) -> None:
+    for column in ("next_allowed_at", "circuit_open_until"):
+        conn = db.open_db(tmp_path / "index.db")
+        assert conn is not None
+        try:
+            conn.execute(
+                "UPDATE rate_limit_state SET next_allowed_at = 0.0, circuit_open_until = 0.0"
+            )
+            conn.execute(
+                f"UPDATE rate_limit_state SET {column} = ? WHERE singleton = 1", (bad_value,)
+            )
+            conn.commit()
+            with pytest.raises(db.IndexSchemaError):
+                reserve_slot(conn, interval=0.0)
+            assert conn.in_transaction is False
+        finally:
+            conn.close()
+
+
+@pytest.mark.parametrize("bad_value", ["broken", "NaN", "Infinity", float("inf")])
+def test_record_circuit_open_classifies_corrupted_existing_value_and_rolls_back(
+    tmp_path: Path, bad_value: object
+) -> None:
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE rate_limit_state SET circuit_open_until = ? WHERE singleton = 1", (bad_value,)
+        )
+        conn.commit()
+        with pytest.raises(db.IndexSchemaError):
+            record_circuit_open(conn, 60.0)
+        assert conn.in_transaction is False
+        row = conn.execute(
+            "SELECT circuit_open_until FROM rate_limit_state WHERE singleton = 1"
+        ).fetchone()
+        assert row is not None
+        assert row[0] == bad_value or str(row[0]) == str(bad_value)
+    finally:
+        conn.close()

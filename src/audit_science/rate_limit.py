@@ -12,9 +12,10 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import Any
 
 from . import config
-from .db import IndexAccessError
+from .db import IndexAccessError, IndexSchemaError
 
 MAX_RESERVE_WAIT_SEC = 60.0
 OS_LOCK_TIMEOUT_SEC = 60.0
@@ -84,7 +85,35 @@ def _acquire_os_lock(fd: int) -> None:
     else:
         import fcntl
 
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + OS_LOCK_TIMEOUT_SEC
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError as exc:
+                if exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting for file lock after {OS_LOCK_TIMEOUT_SEC:.0f}s"
+                    ) from exc
+                time.sleep(0.05)
+
+
+def _state_float(value: Any, column: str) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise IndexSchemaError(f"Invalid rate_limit_state.{column} value: {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise IndexSchemaError(f"Non-finite rate_limit_state.{column} value: {value!r}")
+    return parsed
+
+
+def _rollback_quietly(conn: sqlite3.Connection) -> None:
+    if conn.in_transaction:
+        with suppress(sqlite3.Error):
+            conn.rollback()
 
 
 def _release_os_lock(fd: int) -> None:
@@ -115,7 +144,12 @@ def http_request_lock(conn: sqlite3.Connection) -> Iterator[None]:
         if fchmod is not None:
             with suppress(OSError):
                 fchmod(fd, 0o600)
-        _acquire_os_lock(fd)
+        try:
+            _acquire_os_lock(fd)
+        except TimeoutError as exc:
+            raise IndexAccessError(f"Timed out waiting for HTTP request lock: {exc}") from exc
+        except OSError as exc:
+            raise IndexAccessError(f"Failed to acquire HTTP request lock: {exc}") from exc
         try:
             yield
         finally:
@@ -154,11 +188,11 @@ def reserve_slot(
             ).fetchone()
         if row is None:
             raise RuntimeError("rate_limit_state singleton row is missing")
-        next_allowed = float(row[0])
-        circuit_until = float(row[1])
-        if not math.isfinite(next_allowed) or next_allowed - now > max(60.0, step * 60.0):
+        next_allowed = _state_float(row[0], "next_allowed_at")
+        circuit_until = _state_float(row[1], "circuit_open_until")
+        if next_allowed - now > max(60.0, step * 60.0):
             next_allowed = now
-        if not math.isfinite(circuit_until) or circuit_until > now + config.MAX_RETRY_AFTER_SEC:
+        if circuit_until > now + config.MAX_RETRY_AFTER_SEC:
             circuit_until = 0.0
         if circuit_until > now:
             raise RateLimitedError(circuit_until - now)
@@ -169,9 +203,8 @@ def reserve_slot(
             (new_next, config.utc_now_iso()),
         )
         conn.commit()
-    except Exception:
-        if conn.in_transaction:
-            conn.rollback()
+    except BaseException:
+        _rollback_quietly(conn)
         raise
 
     wait_sec = scheduled - now_func()
@@ -198,13 +231,19 @@ def record_circuit_open(
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute("INSERT OR IGNORE INTO rate_limit_state (singleton) VALUES (1)")
+        row = conn.execute(
+            "SELECT circuit_open_until FROM rate_limit_state WHERE singleton = 1"
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("rate_limit_state singleton row is missing")
+        existing_until = _state_float(row[0], "circuit_open_until")
+        effective_until = max(existing_until, until)
         conn.execute(
             "UPDATE rate_limit_state SET circuit_open_until = ?, last_status_code = 429, "
             "updated_at = ? WHERE singleton = 1",
-            (until, config.utc_now_iso()),
+            (effective_until, config.utc_now_iso()),
         )
         conn.commit()
-    except Exception:
-        if conn.in_transaction:
-            conn.rollback()
+    except BaseException:
+        _rollback_quietly(conn)
         raise
