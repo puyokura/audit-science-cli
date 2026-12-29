@@ -144,3 +144,13 @@ def test_search_unsynced_guard_does_not_touch_network(
     assert payload["message"] == "Local index has not been synced yet."
     assert audit_server.requests == []
     assert not db_env.exists()
+
+
+def test_search_whitespace_filters_are_ignored(
+    synced_index: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for flag in ("--severity", "--field", "--journal"):
+        exit_code, payload, stderr = _run_search(capsys, flag, "   ")
+        assert exit_code == 0
+        assert stderr == ""
+        assert {item["id"] for item in payload["results"]} == {9113, 9114, 9115, 9116}

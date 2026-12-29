@@ -63,18 +63,20 @@ def search_findings(
     params: list[Any] = []
     where_clauses = ["f.tombstoned_at IS NULL"]
     if fts_query is not None:
-        sql_parts.append("JOIN findings_fts ON CAST(findings_fts.finding_id AS INTEGER) = f.id")
+        sql_parts.append("JOIN findings_fts ON findings_fts.rowid = f.id")
         where_clauses.append("findings_fts MATCH ?")
         params.append(fts_query)
     if severity is not None and severity.strip() != "":
         where_clauses.append("LOWER(f.severity) = ?")
         params.append(severity.strip().lower())
-    if field is not None and field != "":
+    field_text = field.strip() if field is not None else ""
+    if field_text:
         where_clauses.append("LOWER(p.field) LIKE '%' || LOWER(?) || '%' ESCAPE '\\'")
-        params.append(_escape_like(field))
-    if journal is not None and journal != "":
+        params.append(_escape_like(field_text))
+    journal_text = journal.strip() if journal is not None else ""
+    if journal_text:
         where_clauses.append("LOWER(p.journal) LIKE '%' || LOWER(?) || '%' ESCAPE '\\'")
-        params.append(_escape_like(journal))
+        params.append(_escape_like(journal_text))
     if year is not None:
         where_clauses.append("p.year = ?")
         params.append(year)
