@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import math
 import os
 import re
 import sqlite3
@@ -15,7 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from . import config
+from . import config, output
 from .models import SyncState
 
 INIT_LOCK_TIMEOUT_SEC = 60.0
@@ -146,6 +147,29 @@ REQUIRED_TABLES = frozenset(
         "finding_details",
         "sync_state",
         "rate_limit_state",
+    }
+)
+
+REQUIRED_INDEXES = frozenset(
+    {
+        "idx_papers_doi",
+        "idx_papers_pmcid",
+        "idx_findings_doi",
+        "idx_findings_pmcid",
+        "idx_findings_paper_key",
+        "idx_findings_active",
+    }
+)
+
+VALID_COVERAGES = frozenset({"not_synced", "public_list_snapshot_as_of"})
+
+FTS_SHADOW_TABLES = frozenset(
+    {
+        "findings_fts_data",
+        "findings_fts_idx",
+        "findings_fts_content",
+        "findings_fts_docsize",
+        "findings_fts_config",
     }
 )
 
@@ -330,7 +354,19 @@ def _create_lock(path: Path) -> Iterator[None]:
         else:
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            deadline = time.monotonic() + INIT_LOCK_TIMEOUT_SEC
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for init lock after {INIT_LOCK_TIMEOUT_SEC:.0f}s"
+                        ) from exc
+                    time.sleep(0.05)
             try:
                 yield
             finally:
@@ -367,6 +403,9 @@ def _schema_problems(conn: sqlite3.Connection, tables: set[str]) -> list[str]:
         if missing:
             problems.append(f"{table} missing columns: {', '.join(missing)}")
     if "findings_fts" in tables:
+        missing_shadow = sorted(FTS_SHADOW_TABLES - tables)
+        for shadow in missing_shadow:
+            problems.append(f"missing table {shadow}")
         try:
             row = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'findings_fts'"
@@ -376,24 +415,124 @@ def _schema_problems(conn: sqlite3.Connection, tables: set[str]) -> list[str]:
         sql_text = "" if row is None or row[0] is None else str(row[0])
         if re.search(r"\bUSING\s+fts5\b", sql_text, re.IGNORECASE) is None:
             problems.append("findings_fts is not an FTS5 virtual table")
+    try:
+        object_rows = conn.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view', 'index')"
+        ).fetchall()
+    except sqlite3.DatabaseError as exc:
+        raise IndexSchemaError(f"Cannot inspect schema objects: {exc}") from exc
+    index_names: set[str] = set()
+    for obj_type, obj_name in object_rows:
+        obj_type_str = str(obj_type)
+        name = str(obj_name)
+        if obj_type_str in ("trigger", "view"):
+            problems.append(f"unexpected {obj_type_str} {name}")
+        elif obj_type_str == "index":
+            index_names.add(name)
+            if name not in REQUIRED_INDEXES and not name.startswith("sqlite_autoindex_"):
+                problems.append(f"unexpected index {name}")
+    for missing_index in sorted(REQUIRED_INDEXES - index_names):
+        problems.append(f"missing index {missing_index}")
     return problems
+
+
+def _is_lock_busy_error(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return True
+    message = str(exc).lower()
+    return "database is locked" in message or "database table is locked" in message
+
+
+def _fts_structural_problems(conn: sqlite3.Connection, *, readonly: bool) -> list[str]:
+    """Run FTS5 integrity-check without mutating the on-disk database in read-only mode."""
+    target = conn
+    mem: sqlite3.Connection | None = None
+    try:
+        if readonly:
+            mem = sqlite3.connect(":memory:")
+            conn.backup(mem)
+            target = mem
+        target.execute("INSERT INTO findings_fts(findings_fts) VALUES('integrity-check')")
+        return []
+    except sqlite3.OperationalError as exc:
+        if _is_lock_busy_error(exc):
+            raise
+        return [f"findings_fts integrity-check failed: {exc}"]
+    except (sqlite3.DatabaseError, MemoryError, OverflowError) as exc:
+        return [f"findings_fts integrity-check failed: {exc}"]
+    finally:
+        if target is conn and conn.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                conn.rollback()
+        if mem is not None:
+            with contextlib.suppress(sqlite3.Error):
+                mem.close()
 
 
 def _recover_singletons(conn: sqlite3.Connection) -> None:
     if conn.execute("SELECT 1 FROM sync_state WHERE singleton = 1").fetchone() is None:
-        conn.execute("INSERT OR IGNORE INTO sync_state (singleton) VALUES (1)")
-        conn.execute(
-            "UPDATE sync_state SET "
-            "local_active_total = ("
-            "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NULL"
-            "), local_tombstoned_total = ("
-            "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NOT NULL"
-            ") WHERE singleton = 1"
-        )
+        total_findings = int(conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0])
+        # Recovering coverage='not_synced' alongside surviving findings would
+        # produce a contradictory state; leave the row absent so integrity checks fail.
+        if total_findings == 0:
+            conn.execute("INSERT OR IGNORE INTO sync_state (singleton) VALUES (1)")
     conn.execute("INSERT OR IGNORE INTO rate_limit_state (singleton) VALUES (1)")
 
 
-def _integrity_problems(conn: sqlite3.Connection) -> list[str]:
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _fts_content_problems(conn: sqlite3.Connection) -> list[str]:
+    missing_sql = (
+        "WITH expected(id, fid, pt, ft, sm, jr, fd) AS ("
+        "SELECT f.id, CAST(f.id AS TEXT), p.title, f.title, f.summary, p.journal, p.field "
+        "FROM findings f JOIN papers p ON p.paper_key = f.paper_key "
+        "WHERE f.tombstoned_at IS NULL"
+        "), actual(rid, fid, pt, ft, sm, jr, fd) AS ("
+        "SELECT rowid, finding_id, paper_title, finding_title, summary, journal, field "
+        "FROM findings_fts"
+        ") SELECT COUNT(*) FROM ("
+        "SELECT fid, pt, ft, sm, jr, fd FROM expected "
+        "EXCEPT "
+        "SELECT fid, pt, ft, sm, jr, fd FROM actual"
+        ")"
+    )
+    extra_sql = (
+        "WITH expected(id, fid, pt, ft, sm, jr, fd) AS ("
+        "SELECT f.id, CAST(f.id AS TEXT), p.title, f.title, f.summary, p.journal, p.field "
+        "FROM findings f JOIN papers p ON p.paper_key = f.paper_key "
+        "WHERE f.tombstoned_at IS NULL"
+        "), actual(rid, fid, pt, ft, sm, jr, fd) AS ("
+        "SELECT rowid, finding_id, paper_title, finding_title, summary, journal, field "
+        "FROM findings_fts"
+        ") SELECT COUNT(*) FROM ("
+        "SELECT fid, pt, ft, sm, jr, fd FROM actual "
+        "EXCEPT "
+        "SELECT fid, pt, ft, sm, jr, fd FROM expected"
+        ")"
+    )
+    # Also verify rowid alignment (rowid must equal finding id, not just finding_id column).
+    rowid_mismatch_sql = (
+        "SELECT COUNT(*) FROM findings_fts fts WHERE NOT EXISTS ("
+        "SELECT 1 FROM findings f JOIN papers p ON p.paper_key = f.paper_key "
+        "WHERE f.id = fts.rowid AND f.tombstoned_at IS NULL AND fts.finding_id = CAST(f.id AS TEXT)"
+        ")"
+    )
+    missing_or_diff = int(conn.execute(missing_sql).fetchone()[0])
+    extra_or_diff = int(conn.execute(extra_sql).fetchone()[0])
+    rowid_mismatches = int(conn.execute(rowid_mismatch_sql).fetchone()[0])
+    if missing_or_diff or extra_or_diff or rowid_mismatches:
+        return [
+            "findings_fts content does not match active findings/papers "
+            f"(expected_missing={missing_or_diff}, extra={extra_or_diff}, "
+            f"rowid_mismatches={rowid_mismatches})"
+        ]
+    return []
+
+
+def _integrity_problems(conn: sqlite3.Connection, *, readonly: bool = False) -> list[str]:
     problems: list[str] = []
     try:
         if conn.execute("SELECT 1 FROM sync_state WHERE singleton = 1").fetchone() is None:
@@ -406,9 +545,12 @@ def _integrity_problems(conn: sqlite3.Connection) -> list[str]:
             problems.append("foreign key constraint violations detected")
 
         state_row = conn.execute(
-            "SELECT local_active_total, local_tombstoned_total FROM sync_state WHERE singleton = 1"
+            "SELECT coverage, snapshot_as_of, local_active_total, local_tombstoned_total "
+            "FROM sync_state WHERE singleton = 1"
         ).fetchone()
         if state_row is not None:
+            coverage = state_row[0]
+            snapshot_as_of = state_row[1]
             active_count = int(
                 conn.execute(
                     "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NULL"
@@ -419,8 +561,30 @@ def _integrity_problems(conn: sqlite3.Connection) -> list[str]:
                     "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NOT NULL"
                 ).fetchone()[0]
             )
-            if state_row[0] != active_count or state_row[1] != tombstoned_count:
+            local_active_total = state_row[2]
+            local_tombstoned_total = state_row[3]
+            if local_active_total != active_count or local_tombstoned_total != tombstoned_count:
                 problems.append("sync_state local counts do not match findings counts")
+
+            if not isinstance(coverage, str) or coverage not in VALID_COVERAGES:
+                problems.append(f"sync_state has invalid coverage: {coverage!r}")
+            elif coverage == "not_synced":
+                if (
+                    snapshot_as_of is not None
+                    or local_active_total != 0
+                    or local_tombstoned_total != 0
+                    or active_count != 0
+                    or tombstoned_count != 0
+                ):
+                    problems.append(
+                        "sync_state not_synced coverage contradicts snapshot or local counts"
+                    )
+            elif coverage == "public_list_snapshot_as_of" and (
+                not isinstance(snapshot_as_of, str) or not snapshot_as_of.strip()
+            ):
+                problems.append(
+                    "sync_state public_list_snapshot_as_of coverage requires snapshot_as_of"
+                )
 
             fts_count = int(conn.execute("SELECT COUNT(*) FROM findings_fts").fetchone()[0])
             if fts_count != active_count:
@@ -434,8 +598,21 @@ def _integrity_problems(conn: sqlite3.Connection) -> list[str]:
             )
             if missing_fts:
                 problems.append(f"{missing_fts} active findings lack matching FTS rows")
-    except sqlite3.OperationalError:
-        raise
+            problems.extend(_fts_structural_problems(conn, readonly=readonly))
+            problems.extend(_fts_content_problems(conn))
+
+        rate_row = conn.execute(
+            "SELECT next_allowed_at, circuit_open_until FROM rate_limit_state WHERE singleton = 1"
+        ).fetchone()
+        if rate_row is not None:
+            if not _is_finite_number(rate_row[0]):
+                problems.append("rate_limit_state next_allowed_at is not a finite number")
+            if not _is_finite_number(rate_row[1]):
+                problems.append("rate_limit_state circuit_open_until is not a finite number")
+    except sqlite3.OperationalError as exc:
+        if _is_lock_busy_error(exc):
+            raise
+        raise IndexSchemaError(f"Cannot validate index integrity: {exc}") from exc
     except sqlite3.DatabaseError as exc:
         raise IndexSchemaError(f"Cannot validate index integrity: {exc}") from exc
     return problems
@@ -472,9 +649,8 @@ def _backup_database(path: Path) -> Path:
         sidecar = Path(f"{path}{suffix}")
         if sidecar.exists():
             sidecar.unlink()
-    print(
-        f"Backed up database with incompatible schema version to {backup_path}",
-        file=sys.stderr,
+    output.safe_stderr_write(
+        f"Backed up database with incompatible schema version to {backup_path}\n"
     )
     return backup_path
 
@@ -487,17 +663,24 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
     ``None``; schema version or required-table mismatches raise dedicated errors.
     """
     try:
-        path = db_path if db_path is not None else config.get_db_path()
-    except (OSError, RuntimeError) as exc:
+        raw_path = db_path if db_path is not None else config.get_db_path()
+        path = Path(raw_path).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
         raise IndexAccessError(f"Cannot resolve index database path: {exc}") from exc
 
     try:
         return _open_db(path, create=create)
+    except ValueError as exc:
+        raise IndexAccessError(f"Cannot access index database: {exc}") from exc
     except OSError as exc:
         raise IndexAccessError(f"Cannot access index database {path}: {exc}") from exc
 
 
 def _open_db(path: Path, *, create: bool) -> sqlite3.Connection | None:
+    try:
+        path = Path(path).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise IndexAccessError(f"Cannot resolve index database path: {exc}") from exc
     _check_parent_chain(path)
     if path.is_dir():
         raise IndexAccessError(f"Index path is a directory: {path}")
@@ -554,7 +737,7 @@ def _open_db(path: Path, *, create: bool) -> sqlite3.Connection | None:
                 raise SchemaVersionError(user_version, config.SCHEMA_VERSION)
             problems = _schema_problems(conn, tables)
             if not problems:
-                problems.extend(_integrity_problems(conn))
+                problems.extend(_integrity_problems(conn, readonly=True))
             if problems:
                 raise IndexSchemaError(
                     f"Index database at {path} has incompatible schema: {'; '.join(problems)}"
@@ -606,7 +789,7 @@ def _open_db(path: Path, *, create: bool) -> sqlite3.Connection | None:
                 try:
                     _apply_pragmas(probe)
                     _recover_singletons(probe)
-                    integrity_problems = _integrity_problems(probe)
+                    integrity_problems = _integrity_problems(probe, readonly=False)
                 except sqlite3.OperationalError as exc:
                     raise IndexAccessError(f"Cannot access index database {path}: {exc}") from exc
                 except IndexSchemaError:
@@ -618,7 +801,17 @@ def _open_db(path: Path, *, create: bool) -> sqlite3.Connection | None:
 
             # Flush uncheckpointed WAL frames into the main DB file before renaming it.
             try:
-                probe.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if probe.in_transaction:
+                    probe.rollback()
+                checkpoint_row = probe.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if checkpoint_row is not None and int(checkpoint_row[0]) != 0:
+                    raise IndexAccessError(
+                        f"Cannot checkpoint index database {path} before backup: database is busy"
+                    )
+            except sqlite3.OperationalError as exc:
+                raise IndexAccessError(
+                    f"Cannot checkpoint index database {path} before backup: {exc}"
+                ) from exc
             finally:
                 probe.close()
             _backup_database(path)
@@ -671,6 +864,8 @@ def compute_freshness(
     """Return (age_hours, freshness, stale_index) for a snapshot timestamp."""
     if snapshot_as_of is None:
         return None, None, False
+    if not isinstance(snapshot_as_of, str):
+        raise IndexSchemaError("Invalid snapshot_as_of timestamp type")
     reference = now if now is not None else config.utc_now()
     try:
         snapshot = config.parse_utc_iso(snapshot_as_of)

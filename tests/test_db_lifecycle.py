@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import sqlite3
 import stat
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -840,7 +842,9 @@ def test_missing_singleton_rows_detected_and_recovered(tmp_path: Path, table: st
     assert not Path(f"{db_path}.bak").exists()
 
 
-def test_missing_singleton_row_preserves_existing_findings(tmp_path: Path) -> None:
+def test_missing_singleton_row_with_existing_findings_is_not_recovered_inconsistent(
+    tmp_path: Path,
+) -> None:
     db_path = tmp_path / "singleton-with-findings.db"
     conn = db.open_db(db_path)
     assert conn is not None
@@ -848,11 +852,40 @@ def test_missing_singleton_row_preserves_existing_findings(tmp_path: Path) -> No
     conn.execute("DELETE FROM sync_state")
     conn.close()
 
+    # Missing singleton row defaults to coverage='not_synced', which must not be
+    # combined with surviving findings (local_active_total > 0) via partial recovery.
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+
     reopened = db.open_db(db_path, create=True)
     assert reopened is not None
     try:
-        assert reopened.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 1
-        assert db.get_sync_state(reopened).local_active_total == 1
+        state = db.get_sync_state(reopened)
+        assert state.coverage == "not_synced"
+        assert state.local_active_total == 0
+        assert reopened.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 0
+    finally:
+        reopened.close()
+    assert Path(f"{db_path}.bak").exists()
+
+
+def test_missing_singleton_row_without_findings_is_recovered(tmp_path: Path) -> None:
+    db_path = tmp_path / "singleton-empty.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("UPDATE rate_limit_state SET updated_at = 'keep-me' WHERE singleton = 1")
+    conn.execute("DELETE FROM sync_state WHERE singleton = 1")
+    conn.close()
+
+    reopened = db.open_db(db_path, create=True)
+    assert reopened is not None
+    try:
+        assert db.get_sync_state(reopened).coverage == "not_synced"
+        assert db.get_sync_state(reopened).local_active_total == 0
+        row = reopened.execute(
+            "SELECT updated_at FROM rate_limit_state WHERE singleton = 1"
+        ).fetchone()
+        assert row is not None and row[0] == "keep-me"
     finally:
         reopened.close()
     assert not Path(f"{db_path}.bak").exists()
@@ -954,3 +987,543 @@ def test_unreachable_parent_dir_raises_index_access_error(
         assert payload["error"] == "index_access_error"
     finally:
         os.chmod(locked_dir, 0o755)
+
+
+# ---------------------------------------------------------------------------
+# #73: extra schema objects (triggers, views, non-required indexes)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "CREATE TRIGGER evil AFTER INSERT ON findings BEGIN DELETE FROM papers; END",
+        "CREATE TRIGGER evil_noop AFTER INSERT ON findings BEGIN SELECT 1; END",
+        "CREATE VIEW extra_view AS SELECT id FROM findings",
+        "CREATE INDEX idx_extra_findings_title ON findings(title)",
+    ],
+)
+def test_extra_triggers_views_and_indexes_are_rejected_or_rebuilt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ddl: str
+) -> None:
+    db_path = tmp_path / "extra-schema.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_papers_doi ON papers(doi_normalized)")
+    conn.execute(ddl)
+    conn.close()
+    before = db_path.read_bytes()
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+    assert db_path.read_bytes() == before
+    assert not Path(f"{db_path}.bak").exists()
+
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+    assert cli.main(["search", "foo"]) == 1
+    payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "invalid_index"
+
+    rebuilt = db.open_db(db_path, create=True)
+    assert rebuilt is not None
+    try:
+        remaining = rebuilt.execute(
+            "SELECT type, name FROM sqlite_master "
+            "WHERE type IN ('trigger', 'view') OR (type = 'index' AND name LIKE 'idx_extra%')"
+        ).fetchall()
+        assert remaining == []
+        assert (
+            rebuilt.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_papers_doi'"
+            ).fetchone()[0]
+            == 1
+        )
+    finally:
+        rebuilt.close()
+    assert Path(f"{db_path}.bak").exists()
+
+
+def test_missing_required_index_is_rejected_or_rebuilt(tmp_path: Path) -> None:
+    db_path = tmp_path / "missing-index.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("DROP INDEX idx_findings_active")
+    conn.close()
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+
+    rebuilt = db.open_db(db_path, create=True)
+    assert rebuilt is not None
+    rebuilt.close()
+    assert Path(f"{db_path}.bak").exists()
+
+
+# ---------------------------------------------------------------------------
+# #74: FTS5 structural integrity and content consistency
+# ---------------------------------------------------------------------------
+
+
+def _insert_synced_finding(conn: sqlite3.Connection, finding_id: int, word: str) -> None:
+    now = "2026-01-02T03:04:05+00:00"
+    paper_key = f"PMC{finding_id}"
+    conn.execute(
+        "INSERT INTO papers (paper_key, title, journal, field, fetched_at, updated_at) "
+        "VALUES (?, ?, 'Nature', 'oncology', ?, ?)",
+        (paper_key, f"{word} paper title", now, now),
+    )
+    conn.execute(
+        "INSERT INTO findings (id, paper_key, title, summary, finding_url, fetched_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            finding_id,
+            paper_key,
+            f"{word} finding title",
+            f"{word} summary",
+            f"https://x/{finding_id}",
+            now,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO findings_fts "
+        "(rowid, finding_id, paper_title, finding_title, summary, journal, field) "
+        "VALUES (?, ?, ?, ?, ?, 'Nature', 'oncology')",
+        (
+            finding_id,
+            str(finding_id),
+            f"{word} paper title",
+            f"{word} finding title",
+            f"{word} summary",
+        ),
+    )
+    conn.execute(
+        "UPDATE sync_state SET coverage = 'public_list_snapshot_as_of', "
+        "snapshot_as_of = ?, last_sync_started_at = ?, local_active_total = ("
+        "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NULL"
+        ") WHERE singleton = 1",
+        (now, now),
+    )
+
+
+def test_fts_text_replacement_is_invalid_index_for_search_and_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "fts-mismatch.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    _insert_synced_finding(conn, 1, "cancer")
+    conn.close()
+
+    # Replace only the FTS body with an unrelated term.
+    raw = sqlite3.connect(str(db_path))
+    raw.execute("DELETE FROM findings_fts")
+    raw.execute(
+        "INSERT INTO findings_fts "
+        "(rowid, finding_id, paper_title, finding_title, summary, journal, field) "
+        "VALUES (1, '1', 'banana', 'banana', 'banana', 'banana', 'banana')"
+    )
+    raw.commit()
+    raw.close()
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+    assert cli.main(["search", "banana"]) == 1
+    payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "invalid_index"
+    assert cli.main(["status"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "invalid_index"
+
+    # create=True backs up and rebuilds cleanly.
+    rebuilt = db.open_db(db_path, create=True)
+    assert rebuilt is not None
+    rebuilt.close()
+    assert Path(f"{db_path}.bak").exists()
+
+
+def test_fts_shadow_index_corruption_detected(tmp_path: Path) -> None:
+    db_path = tmp_path / "fts-shadow.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    _insert_synced_finding(conn, 1, "cancer")
+    # Force multi-segment index data then corrupt a block / docsize row.
+    conn.execute("UPDATE findings_fts SET summary = summary || ' extra tokens here'")
+    conn.close()
+
+    raw = sqlite3.connect(str(db_path))
+    raw.execute(
+        "DELETE FROM findings_fts_docsize WHERE id = (SELECT min(id) FROM findings_fts_docsize)"
+    )
+    raw.commit()
+    raw.close()
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+    assert not Path(f"{db_path}.bak").exists()
+
+    rebuilt = db.open_db(db_path, create=True)
+    assert rebuilt is not None
+    rebuilt.close()
+    assert Path(f"{db_path}.bak").exists()
+
+
+# ---------------------------------------------------------------------------
+# #81: symlink resolution unified across lock, permissions, backup
+# ---------------------------------------------------------------------------
+
+
+def test_symlink_concurrent_initialization_uses_real_target_lock(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_db = real_dir / "index.db"
+    link_db = tmp_path / "link.db"
+    link_db.symlink_to(real_db)
+
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        try:
+            barrier.wait(timeout=5)
+            conn = db.open_db(link_db, create=True)
+            assert conn is not None
+            conn.close()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+    assert errors == []
+    assert link_db.is_symlink()
+    assert real_db.exists()
+    assert Path(f"{real_db}.init.lock").exists()
+    assert not Path(f"{link_db}.init.lock").exists()
+    assert not Path(f"{link_db}.bak").exists()
+    assert not Path(f"{real_db}.bak").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions and symlinks")
+def test_symlink_db_permissions_and_backup_apply_to_real_target(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_db = real_dir / "index.db"
+    link_db = tmp_path / "link.db"
+    link_db.symlink_to(real_db)
+
+    conn = db.open_db(link_db)
+    assert conn is not None
+    for target in (real_db, Path(f"{real_db}-wal"), Path(f"{real_db}-shm")):
+        assert target.exists()
+        os.chmod(target, 0o644)
+    conn.close()
+
+    conn = db.open_db(link_db)
+    assert conn is not None
+    conn.execute("PRAGMA user_version = 99")
+    for target in (real_db, Path(f"{real_db}-wal"), Path(f"{real_db}-shm")):
+        if target.exists():
+            os.chmod(target, 0o644)
+    conn.close()
+
+    reopened = db.open_db(link_db)
+    assert reopened is not None
+    reopened.close()
+
+    assert link_db.is_symlink()
+    assert not Path(f"{link_db}.bak").exists()
+    assert Path(f"{real_db}.bak").exists()
+    assert stat.S_IMODE(Path(f"{real_db}.bak").stat().st_mode) == 0o600
+    assert stat.S_IMODE(real_db.stat().st_mode) == 0o600
+
+
+# ---------------------------------------------------------------------------
+# #83: POSIX flock timeout
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock")
+def test_posix_create_lock_times_out_when_held_by_other_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    target = tmp_path / "index.db"
+    lock_path = Path(f"{target}.init.lock")
+    holder = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        monkeypatch.setattr(db, "INIT_LOCK_TIMEOUT_SEC", 0.15)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            with db._create_lock(target):
+                pytest.fail("lock body must not run on timeout")
+        elapsed = time.monotonic() - started
+        assert 0.1 <= elapsed < 3.0
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock")
+def test_posix_create_lock_non_contention_error_is_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    calls: list[int] = []
+    real_flock = fcntl.flock
+
+    def fake_flock(fd: int, op: int) -> None:
+        calls.append(op)
+        if op & fcntl.LOCK_EX and op & fcntl.LOCK_NB:
+            raise OSError(errno.EINVAL, "Invalid argument")
+        real_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", fake_flock)
+    with pytest.raises(OSError) as exc_info:
+        with db._create_lock(tmp_path / "index.db"):
+            pytest.fail("lock body must not run")
+    assert exc_info.value.errno == errno.EINVAL
+    assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# #84: checkpoint busy classification, NUL paths, sync_state and rate_limit checks
+# ---------------------------------------------------------------------------
+
+
+def test_wal_checkpoint_busy_before_backup_raises_index_access_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "busy-checkpoint.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("PRAGMA user_version = 99")
+    conn.close()
+
+    # Simulate checkpoint failure via a sqlite3.Connection subclass or monkeypatched
+    # connect wrapper so the real code path in _open_db executes.
+    real_connect = sqlite3.connect
+
+    class _CheckpointBusyConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
+            if "wal_checkpoint" in sql.lower():
+                raise sqlite3.OperationalError("database is locked")
+            return self._inner.execute(sql, *args, **kwargs)
+
+    def fake_connect(database: Any, *args: Any, **kwargs: Any) -> Any:
+        inner = real_connect(database, *args, **kwargs)
+        if not kwargs.get("uri"):
+            return _CheckpointBusyConn(inner)
+        return inner
+
+    monkeypatch.setattr(sqlite3, "connect", fake_connect)
+    with pytest.raises(db.IndexAccessError):
+        db.open_db(db_path, create=True)
+    assert db_path.exists()
+    assert not Path(f"{db_path}.bak").exists()
+
+
+def test_wal_checkpoint_truncate_real_writer_contention_raises_index_access_error(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "real-busy.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("PRAGMA user_version = 99")
+    conn.close()
+
+    holder = sqlite3.connect(str(db_path), isolation_level=None, timeout=0.1)
+    holder.execute("PRAGMA locking_mode = EXCLUSIVE")
+    holder.execute("BEGIN EXCLUSIVE")
+    holder.execute(
+        "INSERT INTO papers (paper_key, title, fetched_at, updated_at) VALUES ('p', 't', 'n', 'n')"
+    )
+    try:
+        with pytest.raises(db.IndexAccessError):
+            db.open_db(db_path, create=True)
+        assert db_path.exists()
+    finally:
+        holder.rollback()
+        holder.close()
+
+
+@pytest.mark.parametrize("create", [False, True])
+def test_nul_in_db_path_raises_index_access_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, create: bool
+) -> None:
+    bad = tmp_path / "bad\x00name.db"
+    with pytest.raises(db.IndexAccessError):
+        db.open_db(bad, create=create)
+
+    # OS env vars cannot hold NUL bytes; config.get_db_path rejects them as RuntimeError,
+    # which open_db must classify as IndexAccessError. Also cover NUL coming from resolver.
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(tmp_path) + "/normal.db")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            os, "environ", {**os.environ, "AUDIT_SCIENCE_DB_PATH": str(tmp_path) + "/env\x00bad.db"}
+        )
+        with pytest.raises(db.IndexAccessError):
+            db.open_db(create=create)
+    with monkeypatch.context() as mp:
+        mp.setattr(config, "get_db_path", lambda: Path(str(tmp_path) + "/env\x00bad.db"))
+        with pytest.raises(db.IndexAccessError):
+            db.open_db(create=create)
+
+
+@pytest.mark.parametrize(
+    ("coverage", "snapshot", "active_total", "extra_sql"),
+    [
+        (
+            "not_synced",
+            None,
+            1,
+            "INSERT INTO papers (paper_key, title, fetched_at, updated_at) "
+            "VALUES ('p', 't', 'n', 'n'); "
+            "INSERT INTO findings (id, paper_key, title, finding_url, fetched_at) "
+            "VALUES (1, 'p', 't', 'u', 'n')",
+        ),
+        ("not_synced", "2026-01-02T03:04:05+00:00", 0, None),
+        ("public_list_snapshot_as_of", None, 0, None),
+        ("bogus_coverage", "2026-01-02T03:04:05+00:00", 0, None),
+        ("bogus_coverage", None, 0, None),
+    ],
+)
+def test_sync_state_coverage_snapshot_count_contradictions_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    coverage: str,
+    snapshot: str | None,
+    active_total: int,
+    extra_sql: str | None,
+) -> None:
+    db_path = tmp_path / "contradictory.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    if extra_sql:
+        for stmt in extra_sql.split(";"):
+            stmt = stmt.strip()
+            if stmt:
+                conn.execute(stmt)
+    conn.execute(
+        "UPDATE sync_state SET coverage = ?, snapshot_as_of = ?, local_active_total = ?, "
+        "local_tombstoned_total = 0 WHERE singleton = 1",
+        (coverage, snapshot, active_total),
+    )
+    conn.close()
+    before = db_path.read_bytes()
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+    assert db_path.read_bytes() == before
+
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+    assert cli.main(["status"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "invalid_index"
+
+    rebuilt = db.open_db(db_path, create=True)
+    assert rebuilt is not None
+    rebuilt.close()
+    assert Path(f"{db_path}.bak").exists()
+
+
+@pytest.mark.parametrize(
+    ("column", "bad_value"),
+    [
+        ("next_allowed_at", "not-a-number"),
+        ("next_allowed_at", "nan"),
+        ("next_allowed_at", float("inf")),
+        ("next_allowed_at", float("-inf")),
+        ("circuit_open_until", "broken"),
+        ("circuit_open_until", float("inf")),
+    ],
+)
+def test_rate_limit_state_non_finite_or_non_numeric_detected(
+    tmp_path: Path, column: str, bad_value: Any
+) -> None:
+    db_path = tmp_path / "rate-bad.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute(f"UPDATE rate_limit_state SET {column} = ? WHERE singleton = 1", (bad_value,))
+    conn.close()
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+
+    rebuilt = db.open_db(db_path, create=True)
+    assert rebuilt is not None
+    try:
+        row = rebuilt.execute(
+            "SELECT next_allowed_at, circuit_open_until FROM rate_limit_state WHERE singleton = 1"
+        ).fetchone()
+        assert row is not None and float(row[0]) == 0.0 and float(row[1]) == 0.0
+    finally:
+        rebuilt.close()
+    assert Path(f"{db_path}.bak").exists()
+
+
+# ---------------------------------------------------------------------------
+# #89: DB backup stderr notification must never abort sync body
+# ---------------------------------------------------------------------------
+
+
+def test_backup_database_notification_survives_broken_or_cp932_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from audit_science import output
+
+    # 1) Broken stderr pipe
+    class _BrokenStderr:
+        encoding = "utf-8"
+
+        def write(self, text: str) -> int:
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def flush(self) -> None:
+            raise BrokenPipeError(32, "Broken pipe")
+
+    db_path = tmp_path / "index.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("PRAGMA user_version = 99")
+    conn.close()
+
+    monkeypatch.setattr(sys, "stderr", _BrokenStderr())
+    rebuilt = db.open_db(db_path)
+    assert rebuilt is not None
+    rebuilt.close()
+    assert Path(f"{db_path}.bak").exists()
+
+    # 2) CP932 stderr with non-encodable characters in DB path
+    emoji_dir = tmp_path / "絵文字🎉dir"
+    emoji_dir.mkdir()
+    emoji_db = emoji_dir / "index🎉.db"
+    conn = db.open_db(emoji_db)
+    assert conn is not None
+    conn.execute("PRAGMA user_version = 99")
+    conn.close()
+
+    cp932_buf = io.BytesIO()
+
+    class _Cp932Stderr(io.TextIOWrapper):
+        pass
+
+    wrapper = _Cp932Stderr(cp932_buf, encoding="cp932", errors="strict")
+    monkeypatch.setattr(sys, "stderr", wrapper)
+    rebuilt = db.open_db(emoji_db)
+    assert rebuilt is not None
+    rebuilt.close()
+    assert Path(f"{emoji_db}.bak").exists()
+    assert b"Backed up" in cp932_buf.getvalue()
+    assert output.safe_stderr_write is not None
