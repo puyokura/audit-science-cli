@@ -195,10 +195,12 @@ def _create_lock(path: Path) -> Iterator[None]:
     lock_path = Path(f"{path}.init.lock")
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        try:
-            os.fchmod(fd, 0o600)
-        except (AttributeError, OSError):
-            pass
+        fchmod = getattr(os, "fchmod", None)
+        if fchmod is not None:
+            try:
+                fchmod(fd, 0o600)
+            except OSError:
+                pass
         if sys.platform == "win32":
             import msvcrt
 

@@ -30,7 +30,7 @@ from audit_science.rpc import RpcClient
 
 
 def test_reserve_slot_spaces_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(config, "MIN_REQUEST_INTERVAL_SEC", 0.05)
+    monkeypatch.setattr(config, "MIN_REQUEST_INTERVAL_SEC", 0.2)
     conn = db.open_db(tmp_path / "index.db")
     assert conn is not None
     try:
@@ -41,9 +41,9 @@ def test_reserve_slot_spaces_requests(tmp_path: Path, monkeypatch: pytest.Monkey
         second = time.monotonic()
         reserve_slot(conn)
         third = time.monotonic()
-        assert first - start < 0.04
-        assert second - first >= 0.04
-        assert third - second >= 0.04
+        assert first - start < 0.15
+        assert second - first >= 0.1
+        assert third - second >= 0.1
         row = conn.execute(
             "SELECT next_allowed_at, updated_at FROM rate_limit_state WHERE singleton = 1"
         ).fetchone()

@@ -119,10 +119,12 @@ def http_request_lock(conn: sqlite3.Connection) -> Iterator[None]:
         fallback = Path(tempfile.gettempdir()) / f"audit-science-http-{_user_tag()}.lock"
         fd = os.open(str(fallback), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        try:
-            os.fchmod(fd, 0o600)
-        except (AttributeError, OSError):
-            pass
+        fchmod = getattr(os, "fchmod", None)
+        if fchmod is not None:
+            try:
+                fchmod(fd, 0o600)
+            except OSError:
+                pass
         _acquire_os_lock(fd)
         try:
             yield
