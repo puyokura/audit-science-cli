@@ -44,8 +44,8 @@ def _resolve_lock_path(conn: sqlite3.Connection) -> Path:
 
     candidates: list[Path] = []
     if db_file:
-        candidates.append(Path(f"{db_file}.lock"))
-    candidates.append(Path(tempfile.gettempdir()) / "audit-science-http.lock")
+        candidates.append(Path(f"{db_file}.http.lock"))
+    candidates.append(Path(tempfile.gettempdir()) / f"audit-science-http-{_user_tag()}.lock")
     for path in candidates:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -53,6 +53,13 @@ def _resolve_lock_path(conn: sqlite3.Connection) -> Path:
         except OSError:
             continue
     return candidates[-1]
+
+
+def _user_tag() -> str:
+    getuid = getattr(os, "getuid", None)
+    if getuid is not None:
+        return str(getuid())
+    return os.environ.get("USERNAME") or os.environ.get("USER") or str(os.getpid())
 
 
 def _acquire_os_lock(fd: int) -> None:
@@ -94,9 +101,13 @@ def http_request_lock(conn: sqlite3.Connection) -> Iterator[None]:
     try:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     except OSError:
-        fallback = Path(tempfile.gettempdir()) / "audit-science-http.lock"
+        fallback = Path(tempfile.gettempdir()) / f"audit-science-http-{_user_tag()}.lock"
         fd = os.open(str(fallback), os.O_CREAT | os.O_RDWR, 0o600)
     try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
         _acquire_os_lock(fd)
         try:
             yield

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -16,7 +17,12 @@ import pytest
 from conftest import SRC_DIR, ScriptedServer
 
 from audit_science import config, db
-from audit_science.rate_limit import RateLimitedError, record_circuit_open, reserve_slot
+from audit_science.rate_limit import (
+    RateLimitedError,
+    http_request_lock,
+    record_circuit_open,
+    reserve_slot,
+)
 from audit_science.rpc import RpcClient
 
 
@@ -307,7 +313,7 @@ def test_multi_process_slow_requests_never_overlap(
         assert len(times) == 3
         assert times[1] - times[0] >= 0.95
         assert times[2] - times[1] >= 0.95
-        assert (tmp_path / "index.db.lock").exists()
+        assert (tmp_path / "index.db.http.lock").exists()
     finally:
         server.shutdown()
         server.server_close()
@@ -352,3 +358,17 @@ def test_multi_thread_slow_requests_never_overlap(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         server_thread.join(timeout=5)
+
+
+def test_http_lock_path_and_permissions(tmp_path: Path) -> None:
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        with http_request_lock(conn):
+            pass
+    finally:
+        conn.close()
+    lock_path = tmp_path / "index.db.http.lock"
+    assert lock_path.exists()
+    assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+    assert not (tmp_path / "index.db.lock").exists()

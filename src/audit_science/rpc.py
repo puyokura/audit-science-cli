@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import sqlite3
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -99,6 +101,10 @@ def _validate_base_url(value: str) -> str:
         parts.scheme.lower() not in ("http", "https")
         or not parts.netloc
         or not parts.hostname
+        or parts.query
+        or parts.fragment
+        or parts.username is not None
+        or parts.password is not None
         or any(char.isspace() for char in parts.netloc)
     ):
         raise InvalidBaseUrlError(
@@ -130,6 +136,18 @@ def parse_retry_after(value: str | None) -> float:
 
 def _reject_json_constant(value: str) -> Any:
     raise SchemaChangedError(f"Non-finite JSON constant is not allowed: {value}")
+
+
+def _loads_json_strict(text: str) -> Any:
+    try:
+        return json.loads(text, parse_constant=_reject_json_constant)
+    except RecursionError:
+        old_limit = sys.getrecursionlimit()
+        try:
+            sys.setrecursionlimit(max(old_limit, 10_000))
+            return json.loads(text, parse_constant=_reject_json_constant)
+        finally:
+            sys.setrecursionlimit(old_limit)
 
 
 def _ensure_sqlite_int(value: int, label: str) -> int:
@@ -184,6 +202,19 @@ def _optional_float(value: Any) -> float | None:
             raise SchemaChangedError("Numeric field is not finite")
         return result
     return None
+
+
+def _optional_created_at(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise SchemaChangedError("items[].created_at must be a string")
+    _ensure_utf8(value, "items[].created_at")
+    try:
+        parsed = config.parse_utc_iso(value)
+    except ValueError as exc:
+        raise SchemaChangedError("items[].created_at is not a valid ISO-8601 timestamp") from exc
+    return config.iso_from_datetime(parsed)
 
 
 def _optional_bool(value: Any, default: bool = False) -> bool:
@@ -246,7 +277,7 @@ def parse_finding_item(item: Any) -> FindingRecord:
         impact_grade=_optional_str(item.get("impact_grade")),
         impact_score=_optional_float(item.get("impact_score")),
         finding_url=f"{config.FINDING_URL_BASE}{finding_id}",
-        created_at=_optional_str_or_none(item.get("created_at")),
+        created_at=_optional_created_at(item.get("created_at")),
         journal=journal,
         field=field,
         year=_optional_int(item.get("year"), "items[].year"),
@@ -301,6 +332,7 @@ class RpcClient:
             error_body = ""
             raw_body = b""
             http_exc: urllib.error.HTTPError | None = None
+            content_length_header: str | None = None
             try:
                 with http_request_lock(self.conn):
                     reserve_slot(self.conn)
@@ -314,6 +346,7 @@ class RpcClient:
                     )
                     try:
                         with self._opener.open(request, timeout=config.HTTP_TIMEOUT_SEC) as resp:
+                            content_length_header = resp.headers.get("Content-Length")
                             raw_body = resp.read(config.MAX_RESPONSE_BYTES + 1)
                     except urllib.error.HTTPError as exc:
                         http_exc = exc
@@ -327,20 +360,52 @@ class RpcClient:
                             error_body = ""
                         finally:
                             exc.close()
-            except (urllib.error.URLError, TimeoutError, ConnectionResetError) as exc:
-                network_error = RpcNetworkError(f"Network error while contacting upstream: {exc}")
+                        if status == 429:
+                            retry_after = parse_retry_after(retry_after_header)
+                            record_circuit_open(self.conn, retry_after)
+                            raise RateLimitedError(
+                                retry_after,
+                                f"Upstream returned HTTP 429; pausing requests for "
+                                f"{retry_after:.1f} seconds",
+                            ) from exc
+                    if status is None:
+                        if len(raw_body) > config.MAX_RESPONSE_BYTES:
+                            raise ResponseTooLargeError(
+                                f"Upstream response exceeds maximum size of "
+                                f"{config.MAX_RESPONSE_BYTES} bytes"
+                            )
+                        if content_length_header:
+                            try:
+                                expected_length = int(content_length_header.strip())
+                            except ValueError:
+                                expected_length = -1
+                            if expected_length >= 0 and len(raw_body) < expected_length:
+                                raise RpcNetworkError(
+                                    f"Truncated response: expected {expected_length} bytes, "
+                                    f"got {len(raw_body)}"
+                                )
+            except ResponseTooLargeError:
+                raise
+            except RateLimitedError:
+                raise
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionResetError,
+                BrokenPipeError,
+                http.client.HTTPException,
+                RpcNetworkError,
+            ) as exc:
+                if isinstance(exc, RpcNetworkError):
+                    network_error = exc
+                else:
+                    network_error = RpcNetworkError(
+                        f"Network error while contacting upstream: {exc}"
+                    )
                 attempt_index = self._retry_or_raise(network_error, attempt_index)
                 continue
 
             if status is not None:
-                if status == 429:
-                    retry_after = parse_retry_after(retry_after_header)
-                    record_circuit_open(self.conn, retry_after)
-                    raise RateLimitedError(
-                        retry_after,
-                        f"Upstream returned HTTP 429; pausing requests for "
-                        f"{retry_after:.1f} seconds",
-                    ) from http_exc
                 if 500 <= status <= 599:
                     server_error = RpcHttpError(
                         status,
@@ -355,17 +420,13 @@ class RpcClient:
                     body=error_body,
                 ) from http_exc
 
-            if len(raw_body) > config.MAX_RESPONSE_BYTES:
-                raise ResponseTooLargeError(
-                    f"Upstream response exceeds maximum size of {config.MAX_RESPONSE_BYTES} bytes"
-                )
             try:
                 text = raw_body.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise SchemaChangedError("Upstream response is not valid UTF-8") from exc
             try:
-                return json.loads(text, parse_constant=_reject_json_constant)
-            except json.JSONDecodeError as exc:
+                return _loads_json_strict(text)
+            except (json.JSONDecodeError, RecursionError, ValueError) as exc:
                 raise SchemaChangedError("Upstream response is not valid JSON") from exc
 
     def get_stats_overview(self) -> StatsOverview:
@@ -374,6 +435,8 @@ class RpcClient:
             raise SchemaChangedError("stats.overview response must be an object")
         total_papers = _require_int(data.get("total_papers"), "total_papers")
         confirmed_findings = _require_int(data.get("confirmed_findings"), "confirmed_findings")
+        if total_papers < 0 or confirmed_findings < 0:
+            raise SchemaChangedError("stats.overview counts must be non-negative")
         return StatsOverview(
             total_papers=total_papers,
             confirmed_findings=confirmed_findings,
@@ -393,6 +456,12 @@ class RpcClient:
         page_value = _require_int(data.get("page"), "page")
         page_size_value = _require_int(data.get("page_size"), "page_size")
         total_pages = _require_int(data.get("total_pages"), "total_pages")
+        if total < 0 or total_pages < 0:
+            raise SchemaChangedError("findings.list totals must be non-negative")
+        if page_size_value < 1:
+            raise SchemaChangedError("findings.list page_size must be at least 1")
+        if page_value != page:
+            raise SchemaChangedError(f"findings.list returned page {page_value}, expected {page}")
         items = [parse_finding_item(item) for item in items_raw]
         return FindingsPage(
             items=items,

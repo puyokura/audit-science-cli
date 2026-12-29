@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import http.client
 import json
 import math
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import ScriptedServer
 
-from audit_science import config, db
-from audit_science.rate_limit import RateLimitedError
+from audit_science import config, db, rpc
+from audit_science.rate_limit import RateLimitedError, record_circuit_open
 from audit_science.rpc import (
     InvalidBaseUrlError,
     ResponseTooLargeError,
@@ -36,6 +41,10 @@ from audit_science.rpc import (
         "not-a-url",
         "/relative/path",
         "",
+        "https://audit.science/?foo=bar",
+        "https://audit.science/#frag",
+        "https://user:pass@audit.science",
+        "https://user@audit.science",
     ],
 )
 def test_invalid_base_url_rejected(tmp_path: Path, bad_url: str) -> None:
@@ -260,6 +269,196 @@ def test_overflow_int_and_lone_surrogate_rejected(
         conn.close()
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"total_papers": -1, "confirmed_findings": 1},
+        {"total_papers": 1, "confirmed_findings": -1},
+    ],
+)
+def test_stats_rejects_negative_counts(
+    audit_server: ScriptedServer,
+    tmp_path: Path,
+    fast_config: None,
+    body: dict[str, Any],
+) -> None:
+    audit_server.add_route("/rpc/stats.overview", body)
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        with pytest.raises(SchemaChangedError):
+            RpcClient(conn, base_url=audit_server.base_url).get_stats_overview()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"total": -1},
+        {"total_pages": -3},
+        {"page_size": 0},
+        {"page": 1},
+    ],
+)
+def test_list_rejects_invalid_metadata(
+    audit_server: ScriptedServer,
+    tmp_path: Path,
+    fast_config: None,
+    overrides: dict[str, Any],
+) -> None:
+    body: dict[str, Any] = {
+        "items": [],
+        "total": 0,
+        "page": 2,
+        "page_size": 100,
+        "total_pages": 1,
+    }
+    body.update(overrides)
+    audit_server.add_route("/rpc/findings.list", body)
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url=audit_server.base_url)
+        with pytest.raises(SchemaChangedError):
+            client.list_findings(2)
+    finally:
+        conn.close()
+
+
+def test_429_records_breaker_inside_request_lock(
+    audit_server: ScriptedServer,
+    tmp_path: Path,
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    audit_server.add_route(
+        "/rpc/stats.overview",
+        {"error": "rate limited"},
+        status=429,
+        headers={"Retry-After": "10"},
+    )
+    active = {"in_lock": False, "recorded_inside": False}
+    real_record = record_circuit_open
+
+    @contextmanager
+    def fake_lock(conn: Any) -> Iterator[None]:
+        active["in_lock"] = True
+        try:
+            yield
+        finally:
+            active["in_lock"] = False
+
+    def wrapped_record(conn: Any, retry_after_sec: float) -> None:
+        active["recorded_inside"] = bool(active["in_lock"])
+        real_record(conn, retry_after_sec)
+
+    monkeypatch.setattr(rpc, "http_request_lock", fake_lock)
+    monkeypatch.setattr(rpc, "record_circuit_open", wrapped_record)
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url=audit_server.base_url)
+        with pytest.raises(RateLimitedError):
+            client.get_stats_overview()
+        assert active["recorded_inside"] is True
+    finally:
+        conn.close()
+
+
+class _TruncatingServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _TruncatingHandler)
+        self.lock = threading.Lock()
+        self.count = 0
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{int(self.server_address[1])}"
+
+
+class _TruncatingHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802
+        assert isinstance(self.server, _TruncatingServer)
+        with self.server.lock:
+            self.server.count += 1
+            count = self.server.count
+        if count == 1:
+            body = b'{"total_papers":'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body) + 100))
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+            return
+        body = b'{"total_papers": 10, "confirmed_findings": 2}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+
+def test_truncated_response_is_retried(tmp_path: Path, fast_config: None) -> None:
+    server = _TruncatingServer()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        stats = RpcClient(conn, base_url=server.base_url).get_stats_overview()
+        assert stats.total_papers == 10
+        assert server.count == 2
+    finally:
+        conn.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [http.client.BadStatusLine("bad"), BrokenPipeError("broken pipe")],
+)
+def test_http_exception_and_broken_pipe_are_retried(
+    audit_server: ScriptedServer,
+    tmp_path: Path,
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+) -> None:
+    audit_server.add_route(
+        "/rpc/stats.overview",
+        {"total_papers": 10, "confirmed_findings": 2},
+    )
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url=audit_server.base_url)
+        real_open = client._opener.open
+        calls = {"count": 0}
+
+        def flaky_open(request: Any, timeout: float = 30.0) -> Any:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise error
+            return real_open(request, timeout=timeout)
+
+        monkeypatch.setattr(client._opener, "open", flaky_open)
+        stats = client.get_stats_overview()
+        assert stats.total_papers == 10
+        assert calls["count"] == 2
+    finally:
+        conn.close()
+
+
 def test_lone_surrogate_json_string_rejected(
     audit_server: ScriptedServer,
     tmp_path: Path,
@@ -303,3 +502,18 @@ def test_valid_stats_rpc_still_works(
         assert stats.confirmed_findings == 45
     finally:
         conn.close()
+
+
+def test_parse_finding_item_normalizes_created_at() -> None:
+    base: dict[str, Any] = {
+        "id": 1,
+        "title": "title",
+        "paper_title": "paper",
+        "paper_id": "PMC1234567",
+    }
+    offset = parse_finding_item(dict(base, created_at="2026-12-01T09:00:00+09:00"))
+    assert offset.created_at == "2026-12-01T00:00:00.000000Z"
+    seconds = parse_finding_item(dict(base, created_at="2026-12-01T00:00:00Z"))
+    assert seconds.created_at == "2026-12-01T00:00:00.000000Z"
+    with pytest.raises(SchemaChangedError):
+        parse_finding_item(dict(base, created_at="not-a-timestamp"))
