@@ -169,6 +169,31 @@ def test_search_blank_query_cli_returns_invalid_arguments(
     assert stderr == ""
 
 
+def test_search_rejects_unknown_severity(
+    synced_index: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for severity in ("bogus", "hihg"):
+        exit_code, payload, stderr = _run_search(capsys, "--severity", severity)
+        assert exit_code == 2
+        assert payload["ok"] is False
+        assert payload["error"] == "invalid_arguments"
+        assert stderr == ""
+
+
+@pytest.mark.parametrize("flag", ["--field", "--journal"])
+def test_search_long_filter_does_not_hit_sqlite_like_limit(
+    synced_index: Path,
+    capsys: pytest.CaptureFixture[str],
+    flag: str,
+) -> None:
+    value = "a" * 60_000
+    exit_code, payload, stderr = _run_search(capsys, flag, value)
+    assert exit_code == 0
+    assert payload["ok"] is True
+    assert payload["count"] == 0
+    assert stderr == ""
+
+
 @pytest.mark.parametrize("query", ["", "   ", "\t \n"])
 def test_search_blank_query_direct_call_raises_value_error(
     synced_index: Path,

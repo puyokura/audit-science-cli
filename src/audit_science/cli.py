@@ -34,7 +34,7 @@ from .rpc import (
     RpcNetworkError,
     SchemaChangedError,
 )
-from .searcher import search_findings
+from .searcher import VALID_SEVERITIES, search_findings
 from .sync import SyncCountDropError, SyncIncompleteError, sync_index
 
 MIN_FINDING_ID = 1
@@ -121,7 +121,11 @@ def build_parser() -> argparse.ArgumentParser:
         "search", help="Search active findings in the local FTS5 index"
     )
     search_parser.add_argument("query", nargs="?", default=None)
-    search_parser.add_argument("--severity", default=None)
+    search_parser.add_argument(
+        "--severity",
+        default=None,
+        help="Filter by severity: critical, high, medium, or low",
+    )
     search_parser.add_argument("--field", default=None)
     search_parser.add_argument("--journal", default=None)
     search_parser.add_argument("--year", type=int, default=None)
@@ -213,6 +217,12 @@ def _cmd_check(args: argparse.Namespace) -> int:
 def _cmd_search(args: argparse.Namespace) -> int:
     if args.query is not None and args.query.strip() == "":
         raise CliUsageError("query must not be empty or whitespace-only")
+    if (
+        args.severity is not None
+        and args.severity.strip() != ""
+        and args.severity.strip().lower() not in VALID_SEVERITIES
+    ):
+        raise CliUsageError(f"--severity must be one of: {', '.join(VALID_SEVERITIES)}")
     limit = int(args.limit)
     if limit < 1:
         raise CliUsageError("--limit must be at least 1")

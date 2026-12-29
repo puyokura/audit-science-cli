@@ -469,3 +469,26 @@ def test_search_empty_query_unsynced_still_invalid_arguments(
     assert payload["error"] == "invalid_arguments"
     assert captured.err == ""
     assert not db_env.exists()
+
+
+def test_db_path_env_strips_surrounding_whitespace(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    expected = tmp_path / "index.db"
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", f"  {expected}  ")
+    assert config.get_db_path() == expected
+
+
+def test_invalid_base_url_cli_returns_invalid_base_url(
+    db_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", "http://127.0.0.1:99999")
+    assert cli.main(["sync-index"]) == 1
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["ok"] is False
+    assert payload["error"] == "invalid_base_url"
+    assert captured.err == ""

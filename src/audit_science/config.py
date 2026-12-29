@@ -62,8 +62,9 @@ def _absolute_env_dir(value: str | None) -> Path | None:
 def get_db_path() -> Path:
     """Resolve the SQLite index path for the current platform."""
     override = os.environ.get("AUDIT_SCIENCE_DB_PATH")
-    if override and override.strip():
-        return Path(override).expanduser()
+    cleaned_override = override.strip() if override is not None else ""
+    if cleaned_override:
+        return Path(cleaned_override).expanduser()
     if sys.platform == "win32":
         base = _absolute_env_dir(os.environ.get("LOCALAPPDATA")) or (
             Path.home() / "AppData" / "Local"

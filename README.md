@@ -50,6 +50,8 @@ cat refs.txt | audit-science check --file -
 
 `check` は Web 接続せず、ローカル索引だけを使います。出力は `hits`、`attention`、`summary` の 3 層です。`--verbose` を指定した場合だけ全チェック対象の `results` を追加します。
 
+入力ファイルは UTF-8、UTF-16（BOM 付き）、Shift_JIS を読み込めます。いずれとしても不正なバイト列やバイナリは `invalid_input`（終了コード 2）になります。
+
 照合対象は正規化済みの識別子（DOI / PMCID）単位で重複排除します。同じ論文でも DOI と PMCID の両方が渡された場合は別の識別子として扱い、`summary.total_checked` では 2 件として数えます。同一 DOI に複数の論文（別 paper_key）が紐づく場合は、論文ごとに hit エントリを分けてメタデータを保持します。`--doi`・`--pmcid`・`--file` のすべてが未指定のときだけ `invalid_arguments`（終了コード 2）になります。ファイルが指定されていれば、識別子が 1 件も抽出できなくてもエラーにはせず、`total_checked: 0`・`hits: []`・`attention: []` で終了コード 0 を返します。未同期の場合はファイルを読む前に `index_not_ready`（終了コード 2）を返します。
 
 上記の例の DOI `10.1038/s41586-024-08465-y` について、公開一覧には critical な finding `9113` が含まれておらず、high の finding `10841` のみが含まれます。公開一覧は audit.science 全体の `confirmed` 集合の部分集合であるため、この差は仕様によるものです。
@@ -67,6 +69,8 @@ audit-science search --journal Nature --year 2020
 クエリ文字列を省略した場合は絞り込み条件のみで検索します。`search ""` や `search "   "` のように空文字・空白のみのクエリを明示した場合は `invalid_arguments`（終了コード 2）になります。
 
 `--field` と `--journal` は大文字小文字を無視した部分一致で、`%` や `_` はワイルドカードではなくリテラル文字として扱います。`--year` は 1800〜2200 の整数を受け付け、範囲外は `invalid_arguments`（終了コード 2）です。`--limit` は 1 未満だとエラーになり、100 を超える指定は 100 に切り詰められます。
+
+`--severity` は `critical`、`high`、`medium`、`low` を大文字小文字を無視して受け付けます。これ以外の値は `invalid_arguments`（終了コード 2）です。上流に新しい重大度が追加された場合は CLI の許容値更新が必要です。
 
 FTS5 の tokenizer は `unicode61` 固定です。英語など空白区切りの語は検索できますが、日本語のような空白なし言語の部分文字列検索は対象外です。
 
@@ -145,6 +149,8 @@ audit-science status
 | `AUDIT_SCIENCE_BASE_URL` | なし | RPC 接続先を上書きする。テスト用 |
 
 読み取り専用コマンド（`status` / `check` / `search`）は DB を変更せず、スキーマ不一致時も自動退避しません。書き込みコマンドの `create=True` 経路でスキーマ不一致や必須テーブル欠損を検出した場合だけ、`PRAGMA wal_checkpoint(TRUNCATE)` のうえ `<db_path>.bak` へ 1 世代だけ退避して再作成します。`PRAGMA application_id` が自ツールの値でないファイルには触れず、`foreign_database` で終了します。排他ロックは `<db_path>.init.lock` と `<db_path>.http.lock` に分かれ、POSIX では新規親ディレクトリを `0700`、DB とロックファイルを `0600` で作成します。
+
+読み取り専用環境で未チェックポイントの WAL が残っている場合は、古いスナップショットを返さず `index_access_error` で終了します。
 
 ## AI エージェントでの利用
 

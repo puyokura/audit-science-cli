@@ -10,6 +10,7 @@ from . import config, db
 from .checker import IndexNotReadyError, freshness_fields
 
 VALID_SORTS = ("relevance", "newest", "citations")
+VALID_SEVERITIES = ("critical", "high", "medium", "low")
 
 
 def build_fts_query(query: str) -> str | None:
@@ -21,11 +22,6 @@ def build_fts_query(query: str) -> str | None:
         return None
     quoted = ['"' + token.replace('"', '""') + '"' for token in tokens]
     return " AND ".join(quoted)
-
-
-def _escape_like(value: str) -> str:
-    """Escape SQLite LIKE metacharacters for use with ESCAPE '\\'."""
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def search_findings(
@@ -50,6 +46,9 @@ def search_findings(
         raise ValueError(f"Unsupported sort order: {sort}")
     if limit < 1:
         raise ValueError("limit must be at least 1")
+    severity_text = severity.strip().lower() if severity is not None else ""
+    if severity_text and severity_text not in VALID_SEVERITIES:
+        raise ValueError(f"Unsupported severity: {severity}")
     effective_limit = min(limit, config.MAX_SEARCH_LIMIT)
 
     fts_query = build_fts_query(query) if query is not None else None
@@ -70,17 +69,17 @@ def search_findings(
         sql_parts.append("JOIN findings_fts ON findings_fts.rowid = f.id")
         where_clauses.append("findings_fts MATCH ?")
         params.append(fts_query)
-    if severity is not None and severity.strip() != "":
+    if severity_text:
         where_clauses.append("LOWER(f.severity) = ?")
-        params.append(severity.strip().lower())
+        params.append(severity_text)
     field_text = field.strip() if field is not None else ""
     if field_text:
-        where_clauses.append("LOWER(p.field) LIKE '%' || LOWER(?) || '%' ESCAPE '\\'")
-        params.append(_escape_like(field_text))
+        where_clauses.append("INSTR(LOWER(p.field), LOWER(?)) > 0")
+        params.append(field_text)
     journal_text = journal.strip() if journal is not None else ""
     if journal_text:
-        where_clauses.append("LOWER(p.journal) LIKE '%' || LOWER(?) || '%' ESCAPE '\\'")
-        params.append(_escape_like(journal_text))
+        where_clauses.append("INSTR(LOWER(p.journal), LOWER(?)) > 0")
+        params.append(journal_text)
     if year is not None:
         where_clauses.append("p.year = ?")
         params.append(year)
