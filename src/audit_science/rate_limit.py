@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import config
@@ -121,10 +121,8 @@ def http_request_lock(conn: sqlite3.Connection) -> Iterator[None]:
     try:
         fchmod = getattr(os, "fchmod", None)
         if fchmod is not None:
-            try:
+            with suppress(OSError):
                 fchmod(fd, 0o600)
-            except OSError:
-                pass
         _acquire_os_lock(fd)
         try:
             yield

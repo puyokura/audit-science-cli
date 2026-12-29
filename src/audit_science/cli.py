@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -450,7 +451,8 @@ def _handle_exception(exc: Exception) -> int:
 
 def _silence_broken_stdout() -> None:
     try:
-        devnull = open(os.devnull, "w", encoding="utf-8")
+        # Kept open deliberately so sys.stdout writes discard output during exit.
+        devnull = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
     except OSError:
         return
     try:
@@ -458,10 +460,8 @@ def _silence_broken_stdout() -> None:
     except (AttributeError, OSError, ValueError):
         stdout_fd = -1
     if stdout_fd >= 0:
-        try:
+        with contextlib.suppress(OSError):
             os.dup2(devnull.fileno(), stdout_fd)
-        except OSError:
-            pass
     sys.stdout = devnull
 
 
@@ -498,7 +498,7 @@ def _run_main(argv: Sequence[str] | None = None) -> int:
             details={},
         )
         return 1
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — top-level CLI JSON error boundary
         return _handle_exception(exc)
 
 

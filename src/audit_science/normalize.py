@@ -163,10 +163,7 @@ def extract_identifiers(text: str, source_name: str) -> list[IdentifierInput]:
         matches.sort(key=lambda item: item[0])
 
         for _, kind, raw in matches:
-            if kind == "doi":
-                normalized = normalize_doi(raw)
-            else:
-                normalized = normalize_pmcid(raw)
+            normalized = normalize_doi(raw) if kind == "doi" else normalize_pmcid(raw)
             if normalized is None:
                 continue
             key = (kind, normalized)

@@ -177,7 +177,7 @@ def sync_index(
     previous_state = db.get_sync_state(conn)
     previous_active = previous_state.local_active_total
     fetched_count = len(fetched_by_id)
-    drop_threshold_percent = int(round(config.SYNC_DROP_THRESHOLD_RATIO * 100))
+    drop_threshold_percent = round(config.SYNC_DROP_THRESHOLD_RATIO * 100)
     if not force:
         if (
             upstream_public_total > 0

@@ -245,7 +245,7 @@ class _SlowServer(ThreadingHTTPServer):
 
 
 class _SlowHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         server = cast_server(self.server)
         with server.lock:
             server.active += 1

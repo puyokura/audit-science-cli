@@ -338,7 +338,8 @@ class RpcClient:
             try:
                 with http_request_lock(self.conn):
                     reserve_slot(self.conn)
-                    request = urllib.request.Request(
+                    # base_url scheme is strictly validated as http/https in __init__.
+                    request = urllib.request.Request(  # noqa: S310
                         url,
                         headers={
                             "User-Agent": self.user_agent,
@@ -358,7 +359,7 @@ class RpcClient:
                             error_body = exc.read(config.MAX_RESPONSE_BYTES + 1).decode(
                                 "utf-8", errors="replace"
                             )
-                        except Exception:
+                        except (OSError, http.client.HTTPException, ValueError):
                             error_body = ""
                         finally:
                             exc.close()

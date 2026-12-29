@@ -381,7 +381,7 @@ class _TruncatingServer(ThreadingHTTPServer):
 
 
 class _TruncatingHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         assert isinstance(self.server, _TruncatingServer)
         with self.server.lock:
             self.server.count += 1

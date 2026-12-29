@@ -128,23 +128,35 @@ def check_identifiers(
             continue
 
         if item.identifier_type == "doi":
-            column = "f.doi_normalized"
+            rows = conn.execute(
+                """
+                SELECT f.id, f.title, f.summary, f.severity, f.issue_type,
+                       f.conclusion_impact, f.impact_grade, f.finding_url,
+                       f.paper_key, p.pmcid, p.doi_normalized, p.title, p.journal,
+                       p.year, p.has_correction, p.has_expression_of_concern,
+                       p.is_retracted, p.pubpeer_url
+                FROM findings f
+                JOIN papers p ON p.paper_key = f.paper_key
+                WHERE f.tombstoned_at IS NULL AND f.doi_normalized = ?
+                ORDER BY f.id
+                """,
+                (item.normalized,),
+            ).fetchall()
         else:
-            column = "f.pmcid"
-        rows = conn.execute(
-            f"""
-            SELECT f.id, f.title, f.summary, f.severity, f.issue_type,
-                   f.conclusion_impact, f.impact_grade, f.finding_url,
-                   f.paper_key, p.pmcid, p.doi_normalized, p.title, p.journal,
-                   p.year, p.has_correction, p.has_expression_of_concern,
-                   p.is_retracted, p.pubpeer_url
-            FROM findings f
-            JOIN papers p ON p.paper_key = f.paper_key
-            WHERE f.tombstoned_at IS NULL AND {column} = ?
-            ORDER BY f.id
-            """,
-            (item.normalized,),
-        ).fetchall()
+            rows = conn.execute(
+                """
+                SELECT f.id, f.title, f.summary, f.severity, f.issue_type,
+                       f.conclusion_impact, f.impact_grade, f.finding_url,
+                       f.paper_key, p.pmcid, p.doi_normalized, p.title, p.journal,
+                       p.year, p.has_correction, p.has_expression_of_concern,
+                       p.is_retracted, p.pubpeer_url
+                FROM findings f
+                JOIN papers p ON p.paper_key = f.paper_key
+                WHERE f.tombstoned_at IS NULL AND f.pmcid = ?
+                ORDER BY f.id
+                """,
+                (item.normalized,),
+            ).fetchall()
 
         if rows:
             groups: dict[str, list[tuple[Any, ...]]] = {}
@@ -178,14 +190,24 @@ def check_identifiers(
                     results.append(entry)
             continue
 
-        tombstoned_row = conn.execute(
-            f"""
-            SELECT 1 FROM findings f
-            WHERE f.tombstoned_at IS NOT NULL AND {column} = ?
-            LIMIT 1
-            """,
-            (item.normalized,),
-        ).fetchone()
+        if item.identifier_type == "doi":
+            tombstoned_row = conn.execute(
+                """
+                SELECT 1 FROM findings f
+                WHERE f.tombstoned_at IS NOT NULL AND f.doi_normalized = ?
+                LIMIT 1
+                """,
+                (item.normalized,),
+            ).fetchone()
+        else:
+            tombstoned_row = conn.execute(
+                """
+                SELECT 1 FROM findings f
+                WHERE f.tombstoned_at IS NOT NULL AND f.pmcid = ?
+                LIMIT 1
+                """,
+                (item.normalized,),
+            ).fetchone()
         if tombstoned_row is not None:
             entry = {
                 "identifier": item.normalized,

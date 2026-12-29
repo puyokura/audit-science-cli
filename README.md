@@ -121,6 +121,7 @@ audit-science status
 | `rate_limited` | 1 | HTTP 429 またはサーキットブレーカー開放中 |
 | `network_error` | 1 | ネットワーク障害・応答途中切断の再試行枯渇 |
 | `upstream_http_error` | 1 | 4xx、または 5xx の再試行枯渇 |
+| `rpc_error` | 1 | 上記以外の RPC 通信・応答エラー |
 | `invalid_base_url` | 1 | `AUDIT_SCIENCE_BASE_URL` が http/https のオリジンでない |
 | `response_too_large` | 1 | 上流応答が 16 MiB を超過 |
 | `interrupted` | 1 | Ctrl-C などによる中断 |
