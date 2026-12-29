@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +35,18 @@ MAX_LOCATIONS_PER_IDENTIFIER = 100
 MAX_CHECK_IDENTIFIERS = 5000
 MAX_TEXT_FIELD_CHARS = 100_000
 VALID_SEVERITIES = ("critical", "high", "medium", "low")
+MAX_JSON_DEPTH = 256
+MAX_DISPLAY_TEXT_CHARS = 1_000
+MAX_SEARCH_OUTPUT_CHARS = 1_000_000
+MAX_CHECK_OUTPUT_CHARS = 1_000_000
+MAX_ERROR_BODY_BYTES = 8_192
+CREATED_AT_FUTURE_SKEW_SEC = 300.0
+SYNC_START_FUTURE_SKEW_SEC = 300.0
+MIN_VALID_YEAR = 1800
+MAX_VALID_YEAR = 2200
+_ISO_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
 
 SCOPE_NOTE = (
     "Matches are checked against the audit.science public findings list snapshot "
@@ -56,10 +69,7 @@ def _absolute_env_dir(value: str | None) -> Path | None:
     text = value.strip() if value is not None else ""
     if not text:
         return None
-    try:
-        path = Path(text).expanduser()
-    except RuntimeError:
-        return None
+    path = Path(text)
     return path if path.is_absolute() else None
 
 
@@ -68,6 +78,8 @@ def get_db_path() -> Path:
     override = os.environ.get("AUDIT_SCIENCE_DB_PATH")
     cleaned_override = override.strip() if override is not None else ""
     if cleaned_override:
+        if "\x00" in cleaned_override:
+            raise RuntimeError("Index database path contains a NUL byte.")
         expanded = Path(cleaned_override).expanduser()
         if str(expanded).startswith("~"):
             raise RuntimeError("Could not determine home directory.")
@@ -120,6 +132,8 @@ def utc_now_iso() -> str:
 def parse_utc_iso(value: str) -> datetime:
     """Parse an ISO-8601 timestamp, treating naive timestamps as UTC."""
     text = value.strip()
+    if _ISO_DATETIME_RE.fullmatch(text) is None:
+        raise ValueError(f"Invalid ISO-8601 timestamp: {value!r}")
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
