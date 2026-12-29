@@ -45,6 +45,14 @@ def _truncate(value: str | None, max_chars: int) -> tuple[str | None, bool]:
     return value, False
 
 
+def _normalize_sha256(value: Any) -> str | None:
+    if not isinstance(value, str) or len(value) != 64:
+        return None
+    if any(char not in "0123456789abcdefABCDEF" for char in value):
+        return None
+    return value
+
+
 class _TruncatedFields:
     def __init__(self) -> None:
         self.fields: list[str] = []
@@ -199,7 +207,7 @@ def _extract_detail_fields(
     sha_value = finding_dict.get("verification_sha256")
     script_text = script_value if isinstance(script_value, str) else None
     output_text = output_value if isinstance(output_value, str) else None
-    sha_text = sha_value if isinstance(sha_value, str) else None
+    sha_text = _normalize_sha256(sha_value)
     reviews_value = data.get("reviews")
     reviews: list[Any] = reviews_value if isinstance(reviews_value, list) else []
     raw_json = _dumps_json(data)
@@ -225,6 +233,12 @@ def _build_payload(
 ) -> dict[str, Any]:
     finding_value = raw_data.get("finding")
     finding: dict[str, Any] = dict(finding_value) if isinstance(finding_value, dict) else {}
+    raw_finding_sha = finding.get("verification_sha256")
+    sha_rejected = (
+        raw_finding_sha is not None
+        and raw_finding_sha != ""
+        and _normalize_sha256(raw_finding_sha) is None
+    )
     for key in (
         "evidence_json",
         "verification_script",
@@ -253,7 +267,7 @@ def _build_payload(
         "linked_papers": linked_papers,
         "reviews": reviews_list,
         "sibling_findings": sibling_findings,
-        "verification_sha256": verification_sha256,
+        "verification_sha256": _normalize_sha256(verification_sha256),
         "untrusted_external_data": True,
         "safety_note": config.SAFETY_NOTE,
     }
@@ -275,6 +289,8 @@ def _build_payload(
             unknown_keys.append(key)
 
     truncated_fields = _TruncatedFields()
+    if sha_rejected:
+        truncated_fields.add("verification_sha256")
     excluded_keys = _FIXED_METADATA_KEYS | {
         "verification_script",
         "verification_output",
@@ -319,30 +335,57 @@ def _build_payload(
         return len(_dumps_json(payload, allow_nan=False))
 
     if _serialized_size() > MAX_DETAIL_SERIALIZED_CHARS:
-        for key in reversed(unknown_keys):
-            if key in payload:
-                payload.pop(key, None)
-                truncated_fields.add(key)
         truncated = True
-        payload["truncated"] = True
-        if truncated_fields.fields:
-            payload["truncated_fields"] = truncated_fields.fields
+        for key in reversed(unknown_keys):
+            payload.pop(key, None)
+            truncated_fields.add(key)
+        for key in ("verification_script", "verification_output", "evidence_json"):
+            if _serialized_size() <= MAX_DETAIL_SERIALIZED_CHARS:
+                break
+            if isinstance(payload.get(key), str) and payload[key]:
+                payload[key] = ""
+                truncated_fields.add(key)
+        for key in ("stale_reason", "fetched_at"):
+            if _serialized_size() <= MAX_DETAIL_SERIALIZED_CHARS:
+                break
+            if isinstance(payload.get(key), str) and len(payload[key]) > 200:
+                payload[key] = payload[key][:200]
+                truncated_fields.add(key)
+        array_keys = frozenset({"sibling_findings", "linked_papers", "reviews"})
         for key in ("sibling_findings", "linked_papers", "reviews", "paper", "finding"):
             if _serialized_size() <= MAX_DETAIL_SERIALIZED_CHARS:
                 break
             if key in payload:
-                payload[key] = {"truncated": True}
+                payload[key] = [] if key in array_keys else {"truncated": True}
                 truncated_fields.add(key)
-                truncated = True
-                payload["truncated"] = True
-                if truncated_fields.fields:
-                    payload["truncated_fields"] = truncated_fields.fields
-        if _serialized_size() > MAX_DETAIL_SERIALIZED_CHARS:
-            payload["truncated_fields"] = ["... (fields omitted)"]
     payload["truncated"] = truncated
-    if truncated_fields.fields and "truncated_fields" not in payload:
+    if truncated_fields.fields:
         payload["truncated_fields"] = truncated_fields.fields
+    if _serialized_size() > MAX_DETAIL_SERIALIZED_CHARS:
+        payload["truncated"] = True
+        payload["truncated_fields"] = ["... (fields omitted)"]
     return payload
+
+
+def _get_tombstone_row(conn: sqlite3.Connection, finding_id: int) -> tuple[Any, ...] | None:
+    row: tuple[Any, ...] | None = conn.execute(
+        "SELECT tombstoned_at, finding_url FROM findings "
+        "WHERE id = ? AND tombstoned_at IS NOT NULL",
+        (finding_id,),
+    ).fetchone()
+    return row
+
+
+def _tombstoned_payload(finding_id: int, tombstone_row: tuple[Any, ...]) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "status": "tombstoned",
+        "finding_id": finding_id,
+        "tombstoned_at": tombstone_row[0],
+        "finding_url": tombstone_row[1],
+        "untrusted_external_data": True,
+        "safety_note": config.SAFETY_NOTE,
+    }
 
 
 def _build_from_cache(
@@ -413,15 +456,7 @@ def get_finding_detail(
         (finding_id,),
     ).fetchone()
     if local_row is not None and local_row[0] is not None:
-        return {
-            "ok": True,
-            "status": "tombstoned",
-            "finding_id": finding_id,
-            "tombstoned_at": local_row[0],
-            "finding_url": local_row[1],
-            "untrusted_external_data": True,
-            "safety_note": config.SAFETY_NOTE,
-        }
+        return _tombstoned_payload(finding_id, local_row)
 
     cache_row = conn.execute(
         """
@@ -444,7 +479,7 @@ def get_finding_detail(
                 last_sync_dt = config.parse_utc_iso(state.last_sync_finished_at)
                 after_sync = fetched_dt >= last_sync_dt
             cache_valid = within_ttl and after_sync
-        except ValueError:
+        except (ValueError, OverflowError):
             cache_valid = False
 
     if cache_valid and cache_row is not None:
@@ -470,6 +505,9 @@ def get_finding_detail(
         elif isinstance(exc, RpcHttpError) and 500 <= exc.status_code <= 599:
             reason = f"upstream_http_error ({exc.status_code})"
         if reason is not None and cache_row is not None:
+            tombstone_row = _get_tombstone_row(conn, finding_id)
+            if tombstone_row is not None:
+                return _tombstoned_payload(finding_id, tombstone_row)
             cached = _build_from_cache(
                 cache_row,
                 finding_id=finding_id,
@@ -487,6 +525,9 @@ def get_finding_detail(
         raise SchemaChangedError(
             "findings.get response contains non-finite numbers or invalid text"
         )
+    tombstone_row = _get_tombstone_row(conn, finding_id)
+    if tombstone_row is not None:
+        return _tombstoned_payload(finding_id, tombstone_row)
     evidence_text, script_text, output_text, sha_text, reviews, raw_json = _extract_detail_fields(
         data
     )
@@ -497,7 +538,10 @@ def get_finding_detail(
         INSERT INTO finding_details (
             finding_id, evidence_json, verification_script, verification_output,
             verification_sha256, reviews_json, raw_json, fetched_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (
+            SELECT 1 FROM findings WHERE id = ? AND tombstoned_at IS NOT NULL
+        )
         ON CONFLICT(finding_id) DO UPDATE SET
             evidence_json = excluded.evidence_json,
             verification_script = excluded.verification_script,
@@ -516,8 +560,12 @@ def get_finding_detail(
             _dumps_json(reviews),
             raw_json,
             fetched_at,
+            finding_id,
         ),
     )
+    tombstone_row = _get_tombstone_row(conn, finding_id)
+    if tombstone_row is not None:
+        return _tombstoned_payload(finding_id, tombstone_row)
     return _build_payload(
         data,
         finding_id=finding_id,
