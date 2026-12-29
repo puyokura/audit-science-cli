@@ -12,33 +12,35 @@ from urllib.parse import unquote
 from . import config
 from .models import IdentifierInput, Location
 
-DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:www\.|dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
+DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:www\.|dx\.)?doi\.org/+|doi\s*:\s*)", re.IGNORECASE)
 DOI_RE = re.compile(r"^10\.[0-9]{4,9}/\S+$")
 PMCID_URL_PREFIX_RE = re.compile(
     r"^(?:https?://(?:www\.)?ncbi\.nlm\.nih\.gov/pmc/articles/"
     r"|https?://pmc\.ncbi\.nlm\.nih\.gov/articles/)",
     re.IGNORECASE,
 )
+PMCID_DIRECT_PREFIX_RE = re.compile(r"^pmcid\s*:\s*", re.IGNORECASE)
+PMCID_DIRECT_VALUE_RE = re.compile(r"^(PMC[0-9]+)(?:/.*)?$", re.IGNORECASE)
 PMCID_RE = re.compile(r"^PMC([0-9]+)$")
 
-_HTML_TAG_LOOKAHEAD = (
-    r"</?(?:a|abbr|address|area|article|aside|audio|b|base|bdi|bdo|blockquote|body|"
-    r"br|button|canvas|caption|cite|code|col|colgroup|data|datalist|dd|del|details|"
-    r"dfn|dialog|div|dl|dt|em|fieldset|figcaption|figure|footer|form|h[1-6]|head|"
-    r"header|hgroup|hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|"
-    r"map|mark|menu|meta|meter|nav|noscript|object|ol|optgroup|option|output|p|"
-    r"param|picture|pre|progress|q|rp|rt|ruby|s|samp|script|search|section|select|"
-    r"slot|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|"
-    r"template|textarea|tfoot|th|thead|time|title|tr|track|u|ul|var|video|wbr)"
-    r"(?=[\s/>])"
+# HTML / JATS / PubMed XML tags. Any XML-like open tag is a boundary unless the
+# angle segment contains a SICI "::" marker; SICI segments starting with digits
+# (e.g. <1::AID-CNCR1>, <234>) are preserved by the [A-Za-z] start requirement.
+_XML_TAG_LOOKAHEAD = (
+    r"(?:</|<[!?][^<>]*>|<(?:a|b|i|p|q|s|u)(?=[\s/>])[^<>]*>|"
+    r"<[A-Za-z][A-Za-z0-9_.:-]+(?![^<>]*::)[^<>]*>)"
+)
+_UNSAFE_XML_TAG_RE = re.compile(
+    r"</|<(?:a|b|i|p|q|s|u)(?=[\s/>])[^<>]*>|"
+    r"<[A-Za-z][A-Za-z0-9_.:-]+(?![^<>]*::)[^<>]*>"
 )
 
 DOI_EXTRACT_RE = re.compile(
-    r"(?i)(?:https?://(?:www\.|dx\.)?doi\.org/|doi:\s*)?"
+    r"(?i)(?<![A-Za-z0-9])(?:https?://(?:www\.|dx\.)?doi\.org/+|doi\s*:\s*)?"
     r"10\.[0-9]{4,9}(?:/|%2F)"
-    r"(?:(?!;(?:10\.|https?://|doi:|PMC[0-9]))(?!</)"
-    rf"(?!{_HTML_TAG_LOOKAHEAD})"
-    r"[^\s\"'{}[\]?#`*,，。；：（）「」『』|])+"
+    r"(?:(?!;(?:10\.|https?://|doi\s*:|PMC[0-9]))"
+    rf"(?!{_XML_TAG_LOOKAHEAD})"
+    r"[^\s\"'{}[\]?#`*,，。；：、（）「」『』【】《》〈〉〔〕〖〗［］｛｝＜＞|])+"
 )
 PMCID_EXTRACT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
@@ -47,7 +49,7 @@ PMCID_EXTRACT_RE = re.compile(
     r"PMC[0-9]+(?![A-Za-z0-9])/?"
 )
 
-_TRAILING_PUNCTUATION = ".,;:)]}>:'\"*!。、，；：）」』"
+_TRAILING_PUNCTUATION = ".,;:)]}>:'\"*!。、，；：）」』】》〉〕〗］｝＞"
 _PAIRED_OPENERS = {
     ")": "(",
     "]": "[",
@@ -56,8 +58,16 @@ _PAIRED_OPENERS = {
     "）": "（",
     "」": "「",
     "』": "『",
+    "】": "【",
+    "》": "《",
+    "〉": "〈",
+    "〕": "〔",
+    "〗": "〖",
+    "］": "［",
+    "｝": "｛",
+    "＞": "＜",
 }
-_DOI_SEPARATOR_ESCAPE_RE = re.compile(r"^(10\.[0-9]{4,9})%2F", re.IGNORECASE)
+_PERCENT_SLASH_RE = re.compile(r"%2F", re.IGNORECASE)
 _PERCENT_ESCAPE_RUN_RE = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
 _FORBIDDEN_DECODED_CHARS = frozenset(_TRAILING_PUNCTUATION) | {
     "/",
@@ -66,7 +76,15 @@ _FORBIDDEN_DECODED_CHARS = frozenset(_TRAILING_PUNCTUATION) | {
     "#",
     "(",
     ")",
+    "[",
+    "{",
+    "<",
 }
+_BRACKET_PAIRS = (("(", ")"), ("[", "]"), ("{", "}"), ("<", ">"))
+
+
+class _UnsafePercentEncoding(Exception):
+    """Raised internally when percent escapes encode control/format/space chars."""
 
 
 class InputTooLargeError(Exception):
@@ -112,41 +130,54 @@ def _strip_trailing_punctuation(value: str) -> str:
     return value[:end]
 
 
+def _is_unsafe_percent_run(decoded: str) -> bool:
+    return any(
+        char.isspace() or unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp") for char in decoded
+    )
+
+
 def _is_safe_decoded_run(text: str) -> bool:
     return bool(text) and not any(
-        char in _FORBIDDEN_DECODED_CHARS
-        or char.isspace()
-        or unicodedata.category(char) in ("Cc", "Cf")
-        for char in text
+        char in _FORBIDDEN_DECODED_CHARS or char.isspace() for char in text
     )
 
 
 def _unquote_doi_candidate(candidate: str) -> str:
-    """Decode non-structural escapes; keep delimiters/trim chars as lowercase %xx."""
+    """Canonicalize percent escapes without touching literal '%' characters.
+
+    - '%2F' (case-insensitive) becomes '/' so URL-encoded separators match bare '/'.
+    - Escapes decoding to space, Cc, or Cf characters are rejected (return None).
+    - Escapes that are safe and non-structural decode to their character; remaining
+      percent escapes stay lowercase '%xx' so delimiters such as %3F, %23, %5D and
+      %2E%2E never collide with literal query/fragment/closer characters.
+    """
     parts: list[str] = []
     cursor = 0
     for match in _PERCENT_ESCAPE_RUN_RE.finditer(candidate):
-        literal = candidate[cursor : match.start()]
-        parts.append(literal.replace("%", "%25") if "%" in literal else literal)
+        parts.append(candidate[cursor : match.start()])
         run = match.group(0)
         decoded = unquote(run)
+        if _is_unsafe_percent_run(decoded):
+            raise _UnsafePercentEncoding
         parts.append(decoded if _is_safe_decoded_run(decoded) else run.lower())
         cursor = match.end()
-    literal = candidate[cursor:]
-    parts.append(literal.replace("%", "%25") if "%" in literal else literal)
+    parts.append(candidate[cursor:])
     return "".join(parts)
 
 
-def _parentheses_balanced(value: str) -> bool:
-    depth = 0
+def _brackets_balanced(value: str) -> bool:
+    stack: list[str] = []
+    openers = {opener for pair in _BRACKET_PAIRS for opener in pair[:1]}
+    closer_map = dict(_BRACKET_PAIRS)
     for char in value:
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth < 0:
+        if char in openers:
+            stack.append(char)
+        elif char in closer_map.values():
+            if not stack:
                 return False
-    return depth == 0
+            if closer_map[stack.pop()] != char:
+                return False
+    return not stack
 
 
 def normalize_doi(value: str) -> str | None:
@@ -161,12 +192,19 @@ def normalize_doi(value: str) -> str | None:
     candidate = _strip_trailing_punctuation(candidate)
     candidate = candidate.rstrip("/")
     candidate = _strip_trailing_punctuation(candidate)
-    candidate = _DOI_SEPARATOR_ESCAPE_RE.sub(r"\1/", candidate, count=1)
-    candidate = _unquote_doi_candidate(candidate)
-    candidate = candidate.lower()
-    if any(unicodedata.category(char) in ("Cc", "Cf") for char in candidate):
+    candidate = _PERCENT_SLASH_RE.sub("/", candidate)
+    try:
+        candidate = _unquote_doi_candidate(candidate)
+    except _UnsafePercentEncoding:
         return None
-    if not _parentheses_balanced(candidate):
+    candidate = candidate.lower()
+    if any(char.isspace() or unicodedata.category(char) in ("Cc", "Cf") for char in candidate):
+        return None
+    candidate = _strip_trailing_punctuation(candidate)
+    candidate = candidate.rstrip("/")
+    if _UNSAFE_XML_TAG_RE.search(candidate) is not None:
+        return None
+    if not _brackets_balanced(candidate):
         return None
     if DOI_RE.fullmatch(candidate) is None:
         return None
@@ -176,14 +214,14 @@ def normalize_doi(value: str) -> str | None:
 def normalize_pmcid(value: str) -> str | None:
     """Normalize a PMCID string, returning None when it is not a valid PMCID."""
     candidate = value.strip().lstrip("\ufeff").strip()
+    candidate = PMCID_DIRECT_PREFIX_RE.sub("", candidate, count=1).strip()
     candidate = PMCID_URL_PREFIX_RE.sub("", candidate, count=1)
     candidate = candidate.split("#", 1)[0].split("?", 1)[0]
     candidate = candidate.rstrip("/")
-    candidate = candidate.upper()
-    match = PMCID_RE.fullmatch(candidate)
+    match = PMCID_DIRECT_VALUE_RE.fullmatch(candidate)
     if match is None:
         return None
-    digits = match.group(1).lstrip("0")
+    digits = match.group(1)[3:].lstrip("0")
     if not digits:
         return None
     return f"PMC{digits}"
@@ -200,28 +238,40 @@ def _decode_input_bytes(data: bytes, source_name: str) -> str:
         return text
     if b"\x00" in data:
         raise InvalidInputError(f"Binary input is not supported: {source_name}")
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        if data.startswith(b"\xef\xbb\xbf"):
-            raise InvalidInputError(f"Input is not valid UTF-8 text: {source_name}") from None
-        # ASCII bytes are never consumed as UTF-8 continuation bytes, so replace
-        # mode keeps embedded ASCII DOIs/PMCIDs intact regardless of legacy encoding.
-        return data.decode("utf-8-sig", errors="replace")
+    # ASCII bytes are never consumed as UTF-8 continuation bytes, so replace
+    # mode keeps embedded ASCII DOIs/PMCIDs intact regardless of legacy encoding,
+    # with or without a leading UTF-8 BOM.
+    return data.decode("utf-8-sig", errors="replace")
+
+
+def _read_stdin_text() -> str:
+    stdin = sys.stdin
+    buffer = getattr(stdin, "buffer", None)
+    max_bytes = config.MAX_INPUT_FILE_BYTES + 1
+    if buffer is not None:
+        data = buffer.read(max_bytes)
+        if len(data) > config.MAX_INPUT_FILE_BYTES:
+            raise InputTooLargeError(f"Input exceeds {config.MAX_INPUT_FILE_BYTES} bytes: <stdin>")
+        return _decode_input_bytes(data, "<stdin>")
+
+    raw = stdin.read(max_bytes)
+    data = raw.encode("utf-8") if isinstance(raw, str) else raw
+    if len(data) > config.MAX_INPUT_FILE_BYTES:
+        raise InputTooLargeError(f"Input exceeds {config.MAX_INPUT_FILE_BYTES} bytes: <stdin>")
+    return _decode_input_bytes(data, "<stdin>")
 
 
 def read_input_text(path: str) -> tuple[str, str]:
     """Read a UTF-8/UTF-16 text input, rejecting oversized and binary content."""
     if path == "-":
         try:
-            data = sys.stdin.buffer.read(config.MAX_INPUT_FILE_BYTES + 1)
-        except OSError as exc:
+            return _read_stdin_text(), "<stdin>"
+        except (OSError, UnicodeError, AttributeError) as exc:
             raise InvalidInputError(f"Cannot read stdin: {exc}") from exc
-        source_name = "<stdin>"
     else:
         input_path = Path(path)
         try:
-            if not input_path.exists() or not input_path.is_file():
+            if not input_path.exists() or input_path.is_dir():
                 raise InvalidInputError(f"Input file not found: {path}")
             with input_path.open("rb") as handle:
                 data = handle.read(config.MAX_INPUT_FILE_BYTES + 1)

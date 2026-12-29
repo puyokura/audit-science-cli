@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import json
+import os
 import sys
 import time
 from collections.abc import Callable
@@ -201,9 +203,9 @@ def test_input_file_errors_exit_code_2(
     assert oversized_payload["error"] == "input_too_large"
     assert oversized_payload["ok"] is False
 
-    invalid_utf8 = tmp_path / "invalid_utf8.txt"
-    invalid_utf8.write_bytes(b"\xff\xfe\xfd 10.1038/x")
-    assert cli.main(["check", "--file", str(invalid_utf8)]) == 2
+    invalid_utf16 = tmp_path / "invalid_utf16.txt"
+    invalid_utf16.write_bytes(b"\xff\xfe\x00")
+    assert cli.main(["check", "--file", str(invalid_utf16)]) == 2
     invalid_payload: dict[str, Any] = json.loads(capsys.readouterr().out)
     assert invalid_payload["error"] == "invalid_input"
 
@@ -433,10 +435,6 @@ def test_read_shift_jis_and_non_utf8_fallback(tmp_path: Path) -> None:
     items = extract_identifiers(text, str(shift_jis_path))
     assert [item.normalized for item in items] == ["10.1038/s41586-020-00001"]
 
-    invalid_path = tmp_path / "invalid.txt"
-    invalid_path.write_bytes(b"\xff\xfe\xfd 10.1038/x")
-    with pytest.raises(InvalidInputError):
-        read_input_text(str(invalid_path))
     invalid_plain_path = tmp_path / "invalid_plain.txt"
     invalid_plain_path.write_bytes(b"\x80 10.1038/x")
     text_plain, _ = read_input_text(str(invalid_plain_path))
@@ -445,8 +443,18 @@ def test_read_shift_jis_and_non_utf8_fallback(tmp_path: Path) -> None:
     ]
     invalid_bom_path = tmp_path / "invalid_bom.txt"
     invalid_bom_path.write_bytes(b"\xef\xbb\xbf\xff 10.1038/s41586-020-00001")
-    with pytest.raises(InvalidInputError):
-        read_input_text(str(invalid_bom_path))
+    text_bom_invalid, _ = read_input_text(str(invalid_bom_path))
+    assert [
+        item.normalized for item in extract_identifiers(text_bom_invalid, "invalid_bom.txt")
+    ] == ["10.1038/s41586-020-00001"]
+    bom_latin1_path = tmp_path / "bom_latin1.txt"
+    bom_latin1_path.write_bytes(b"\xef\xbb\xbfM\xfcller 10.1038/s41586-020-00001 PMC12345")
+    text_bom_latin1, _ = read_input_text(str(bom_latin1_path))
+    bom_latin1_ids = {
+        (item.identifier_type, item.normalized)
+        for item in extract_identifiers(text_bom_latin1, "bom_latin1.txt")
+    }
+    assert bom_latin1_ids == {("doi", "10.1038/s41586-020-00001"), ("pmcid", "PMC12345")}
 
 
 @pytest.mark.parametrize(
@@ -468,8 +476,10 @@ def test_strip_trailing_punctuation_linear_time(opener: str, closer: str) -> Non
 
 def test_normalize_doi_percent_encoding_canonical_and_idempotent() -> None:
     assert normalize_doi("10.1000%2Fabc") == "10.1000/abc"
+    assert normalize_doi("https://doi.org/10.1000/a%2Fb") == normalize_doi("10.1000/a/b")
     expected = {
-        "10.1000/foo%2Fbar": "10.1000/foo%2fbar",
+        "10.1000/foo%2Fbar": "10.1000/foo/bar",
+        "10.1000/a%2fb": "10.1000/a/b",
         "10.1000/foo%252Fbar": "10.1000/foo%252fbar",
         "10.1000/foo%5D": "10.1000/foo%5d",
         "10.1000/foo%2E%2E": "10.1000/foo%2e%2e",
@@ -489,6 +499,180 @@ def test_normalize_doi_percent_encoding_canonical_and_idempotent() -> None:
         "10.1000/foo%3fother",
         "10.1000/foo",
     }
+
+
+def test_normalize_doi_percent_rejects_control_space_and_keeps_raw_percent() -> None:
+    assert normalize_doi("10.1000/100%pure") == "10.1000/100%pure"
+    assert normalize_doi("10.1000/100%pure") != normalize_doi("10.1000/100%25pure")
+    for bad in (
+        "10.1000/abc%00def",
+        "10.1000/abc%0adef",
+        "10.1000/abc%0Adef",
+        "10.1000/abc%20def",
+        "10.1000/abc%09def",
+        "10.1000/abc%7fdef",
+        "10.1000/abc%1fdef",
+        "10.1000/abc%C2%ADdef",
+    ):
+        assert normalize_doi(bad) is None, bad
+        assert extract_identifiers(bad, "x") == [], bad
+    assert normalize_doi("10.1000/abc%2520def") == "10.1000/abc%2520def"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("10.1038/a、10.1016/b", ["10.1038/a", "10.1016/b"]),
+        ("【10.1038/a】と《10.1016/b》", ["10.1038/a", "10.1016/b"]),
+        ("〈10.1038/a〉〔10.1016/b〕［10.1038/c］", ["10.1038/a", "10.1016/b", "10.1038/c"]),
+        ("10.1038/a。10.1016/b、10.1038/c", ["10.1038/a", "10.1016/b", "10.1038/c"]),
+        (
+            '<ext-link ext-link-type="doi" xlink:href="https://doi.org/10.1038/a">'
+            "10.1038/a</ext-link>",
+            ["10.1038/a"],
+        ),
+        ("10.1038/a<ext-link>foo</ext-link>10.1016/b", ["10.1038/a", "10.1016/b"]),
+        ('10.1038/a<xref rid="B1">1</xref>', ["10.1038/a"]),
+        ("10.1038/a<xref>1</xref>10.1016/b", ["10.1038/a", "10.1016/b"]),
+        ("10.1038/a<xref/>10.1016/b", ["10.1038/a", "10.1016/b"]),
+        ("10.1038/a<article-id>10.1016/b</article-id>", ["10.1038/a", "10.1016/b"]),
+        ("10.1038/a<custom-tag attr='x'>10.1016/b</custom-tag>", ["10.1038/a", "10.1016/b"]),
+        ("id=9910.1038/a foo10.1038/a", []),
+        ("x9910.1038/a abc10.1038/c", []),
+        ("_10.1038/b", ["10.1038/b"]),
+        ("doi:10.1038/a https://doi.org/10.1016/b", ["10.1038/a", "10.1016/b"]),
+        (
+            "10.1002/1097-0258(2000)19:13<39::aid-sim704>3.0.CO;2-4",
+            ["10.1002/1097-0258(2000)19:13<39::aid-sim704>3.0.co;2-4"],
+        ),
+        (
+            "10.1002/(SICI)1097-0142(1999)85:1<1::AID-CNCR1>3.0.CO;2-4",
+            ["10.1002/(sici)1097-0142(1999)85:1<1::aid-cncr1>3.0.co;2-4"],
+        ),
+    ],
+)
+def test_extract_doi_japanese_xml_and_boundary_rules(text: str, expected: list[str]) -> None:
+    items = extract_identifiers(text, "input.xml")
+    assert [item.normalized for item in items] == expected
+
+
+def test_normalize_doi_accepts_double_slash_and_doi_space_prefix() -> None:
+    assert normalize_doi("https://doi.org//10.1038/a") == "10.1038/a"
+    assert normalize_doi("http://dx.doi.org//10.1038/a") == "10.1038/a"
+    assert normalize_doi("doi :10.1038/a") == "10.1038/a"
+    assert normalize_doi("doi : 10.1038/a") == "10.1038/a"
+    assert normalize_doi("doi:https://doi.org//10.1038/a") == "10.1038/a"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "10.1000/abc[def",
+        "10.1000/abc<def",
+        "10.1000/abc]def[",
+        "10.1000/abc>def<",
+        "10.1000/abc{def",
+        "10.1000/abc}def{",
+        "10.1000/abc(def",
+        "10.1000/abc)def(",
+    ],
+)
+def test_normalize_doi_rejects_unbalanced_brackets(value: str) -> None:
+    assert normalize_doi(value) is None
+
+
+def test_normalize_doi_keeps_balanced_sici_and_bracket_segments() -> None:
+    assert normalize_doi("10.1000/a[1]b<c>d(e)") == "10.1000/a[1]b<c>d(e)"
+    assert normalize_doi("10.1000/a[1]]") == "10.1000/a[1]"
+    assert normalize_doi("10.1000/sici<39::aid-sim704>") == "10.1000/sici<39::aid-sim704>"
+
+
+def test_normalize_pmcid_direct_matches_extraction() -> None:
+    variants = [
+        "https://pmc.ncbi.nlm.nih.gov/articles/PMC123/table/T1/",
+        "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC123/bin/suppl.pdf",
+        "https://pmc.ncbi.nlm.nih.gov/articles/PMC123/?report=classic",
+        "pmcid:PMC123",
+        "PMCID: PMC123",
+        "pmcid: PMC123",
+    ]
+    for raw in variants:
+        assert normalize_pmcid(raw) == "PMC123", raw
+        extracted = [
+            item.normalized
+            for item in extract_identifiers(raw, "x")
+            if item.identifier_type == "pmcid"
+        ]
+        assert extracted == ["PMC123"], raw
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process substitution FIFO")
+def test_read_input_text_accepts_fifo(tmp_path: Path) -> None:
+    import threading
+
+    fifo_path = tmp_path / "input.fifo"
+    os.mkfifo(fifo_path)
+    writer_done = threading.Event()
+
+    def write_fifo() -> None:
+        try:
+            fd = os.open(str(fifo_path), os.O_WRONLY)
+            try:
+                os.write(fd, b"10.1038/fromfifo PMC123\n")
+            finally:
+                os.close(fd)
+        finally:
+            writer_done.set()
+
+    writer = threading.Thread(target=write_fifo, daemon=True)
+    writer.start()
+    text, name = read_input_text(str(fifo_path))
+    assert writer_done.wait(timeout=3)
+    assert name == str(fifo_path)
+    assert {item.normalized for item in extract_identifiers(text, name)} == {
+        "10.1038/fromfifo",
+        "PMC123",
+    }
+
+
+def test_read_input_text_stdin_without_buffer_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class TextOnlyStdin:
+        def read(self, size: int = -1) -> str:
+            return "10.1038/stdin PMC123"
+
+    monkeypatch.setattr(sys, "stdin", TextOnlyStdin())
+    text, name = read_input_text("-")
+    assert name == "<stdin>"
+    assert {item.normalized for item in extract_identifiers(text, name)} == {
+        "10.1038/stdin",
+        "PMC123",
+    }
+
+    class RaisingTextStdin:
+        def read(self, size: int = -1) -> str:
+            raise UnicodeError("bad encoding")
+
+    monkeypatch.setattr(sys, "stdin", RaisingTextStdin())
+    with pytest.raises(InvalidInputError):
+        read_input_text("-")
+
+    class OversizedTextStdin:
+        def read(self, size: int = -1) -> str:
+            return "x" * size
+
+    monkeypatch.setattr(sys, "stdin", OversizedTextStdin())
+    with pytest.raises(InputTooLargeError):
+        read_input_text("-")
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("10.1038/str"))
+    text_io, _ = read_input_text("-")
+    assert extract_identifiers(text_io, "stdin")[0].normalized == "10.1038/str"
+
+    monkeypatch.setattr(sys, "stdin", io.BytesIO(b"10.1038/bytesio"))
+    text_bytes_io, _ = read_input_text("-")
+    assert extract_identifiers(text_bytes_io, "stdin")[0].normalized == "10.1038/bytesio"
 
 
 @pytest.mark.parametrize(
@@ -547,18 +731,25 @@ def test_extract_doi_markdown_semicolon_and_html_boundaries() -> None:
 
 def test_extract_preserves_sici_angle_segments_and_strips_known_html_tags() -> None:
     items = extract_identifiers(
-        "10.1000/sici<234>\n10.1000/abc<def>\n10.1000/plain<br>PMC12345\n"
+        "10.1000/sici<234>\n10.1000/abc<1::def>\n10.1000/plain<br>PMC12345\n"
+        "10.1038/a<custom>10.1016/b\n10.1038/a<disp-quote>10.1016/b\n"
         "<div>10.1038/s41586-020-00001<cite>Nature</cite></div>\n"
         "10.1038/s41586-020-00001<time>2020</time>",
         "refs.md",
     )
     by_key = {(item.identifier_type, item.normalized) for item in items}
     assert ("doi", "10.1000/sici<234>") in by_key
-    assert ("doi", "10.1000/abc<def>") in by_key
+    assert ("doi", "10.1000/abc<1::def>") in by_key
     assert ("doi", "10.1000/plain") in by_key
+    assert ("doi", "10.1038/a") in by_key
+    assert ("doi", "10.1016/b") in by_key
     assert ("pmcid", "PMC12345") in by_key
     assert ("doi", "10.1038/s41586-020-00001") in by_key
     assert normalize_doi("10.1000/sici<234>") == "10.1000/sici<234>"
+    assert normalize_doi("10.1038/a<custom>10.1016/b") is None
+    assert normalize_doi("10.1000/a[1]b<c>d(e)") == "10.1000/a[1]b<c>d(e)"
+    bracket_items = extract_identifiers("10.1000/a<c>d(e)", "refs.md")
+    assert [item.normalized for item in bracket_items] == ["10.1000/a<c>d(e)"]
 
 
 def test_extract_identifiers_caps_locations_and_sets_flag() -> None:
