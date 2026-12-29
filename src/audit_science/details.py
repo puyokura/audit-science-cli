@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-import sys
 from datetime import datetime
 from typing import Any
 
@@ -35,6 +34,54 @@ _FIXED_METADATA_KEYS = frozenset(
         "truncated_fields",
     }
 )
+_PROTECTED_DICT_KEYS = frozenset(
+    {
+        "ok",
+        "status",
+        "finding_id",
+        "source",
+        "fetched_at",
+        "stale",
+        "finding",
+        "paper",
+        "linked_papers",
+        "reviews",
+        "sibling_findings",
+        "verification_sha256",
+        "untrusted_external_data",
+        "safety_note",
+        "stale_reason",
+        "truncated",
+        "truncated_fields",
+        "verification_script",
+        "verification_output",
+        "evidence_json",
+        "id",
+        "title",
+        "summary",
+        "paper_title",
+        "journal",
+        "field",
+        "issue_type",
+        "severity",
+        "conclusion_impact",
+        "impact_grade",
+        "impact_score",
+        "finding_url",
+        "created_at",
+        "pmcid",
+        "doi",
+        "doi_normalized",
+        "year",
+        "citations",
+        "has_correction",
+        "has_expression_of_concern",
+        "is_retracted",
+        "pubpeer_url",
+        "name",
+        "rationale",
+    }
+)
 
 
 def _truncate(value: str | None, max_chars: int) -> tuple[str | None, bool]:
@@ -45,12 +92,27 @@ def _truncate(value: str | None, max_chars: int) -> tuple[str | None, bool]:
     return value, False
 
 
+def _unique_key(base: str, max_chars: int, used: set[str]) -> str:
+    if base not in used:
+        return base
+    counter = 2
+    while True:
+        suffix = f"~{counter}"
+        if max_chars > len(suffix):
+            candidate = base[: max_chars - len(suffix)] + suffix
+        else:
+            candidate = base + suffix
+        if candidate not in used:
+            return candidate
+        counter += 1
+
+
 def _normalize_sha256(value: Any) -> str | None:
     if not isinstance(value, str) or len(value) != 64:
         return None
     if any(char not in "0123456789abcdefABCDEF" for char in value):
         return None
-    return value
+    return value.lower()
 
 
 class _TruncatedFields:
@@ -91,12 +153,19 @@ def _sanitize_value(
         return "[truncated]"
     if isinstance(value, dict):
         result: dict[str, Any] = {}
+        used_keys: set[str] = set()
         for index, (key, item) in enumerate(value.items()):
             if index >= item_limit:
                 truncated_fields.add(path)
                 break
-            key_text = str(key)
+            raw_key = str(key)
+            key_truncated = raw_key not in _PROTECTED_DICT_KEYS and len(raw_key) > max_chars
+            base_key = raw_key[:max_chars] if key_truncated else raw_key
+            key_text = _unique_key(base_key, max_chars, used_keys)
+            used_keys.add(key_text)
             child_path = f"{path}.{key_text}" if path else key_text
+            if key_text != raw_key:
+                truncated_fields.add(child_path)
             result[key_text] = _sanitize_value(
                 item,
                 max_chars,
@@ -138,10 +207,34 @@ def _valid_utf8(value: str) -> bool:
     return True
 
 
+def _json_text_exceeds_max_depth(text: str, max_depth: int) -> bool:
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif char in "]}":
+            depth = max(0, depth - 1)
+    return False
+
+
 def _validate_json_value(value: Any) -> bool:
-    stack: list[Any] = [value]
+    stack: list[tuple[Any, int]] = [(value, 1)]
     while stack:
-        current = stack.pop()
+        current, depth = stack.pop()
         if isinstance(current, float):
             if not math.isfinite(current):
                 return False
@@ -149,26 +242,24 @@ def _validate_json_value(value: Any) -> bool:
             if not _valid_utf8(current):
                 return False
         elif isinstance(current, dict):
+            if depth > config.MAX_JSON_DEPTH:
+                return False
             for key, item in current.items():
                 if not isinstance(key, str) or not _valid_utf8(key):
                     return False
-                stack.append(item)
+                stack.append((item, depth + 1))
         elif isinstance(current, list):
-            stack.extend(current)
+            if depth > config.MAX_JSON_DEPTH:
+                return False
+            stack.extend((item, depth + 1) for item in current)
     return True
 
 
 def _loads_strict(text: str) -> Any:
+    if _json_text_exceeds_max_depth(text, config.MAX_JSON_DEPTH):
+        return None
     try:
-        try:
-            parsed = json.loads(text, parse_constant=_reject_json_constant)
-        except RecursionError:
-            old_limit = sys.getrecursionlimit()
-            try:
-                sys.setrecursionlimit(max(old_limit, 10_000))
-                parsed = json.loads(text, parse_constant=_reject_json_constant)
-            finally:
-                sys.setrecursionlimit(old_limit)
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
     except (json.JSONDecodeError, ValueError, RecursionError):
         return None
     if not _validate_json_value(parsed):
@@ -177,15 +268,7 @@ def _loads_strict(text: str) -> Any:
 
 
 def _dumps_json(value: Any, **kwargs: Any) -> str:
-    try:
-        return json.dumps(value, ensure_ascii=False, **kwargs)
-    except RecursionError:
-        old_limit = sys.getrecursionlimit()
-        try:
-            sys.setrecursionlimit(max(old_limit, 10_000))
-            return json.dumps(value, ensure_ascii=False, **kwargs)
-        finally:
-            sys.setrecursionlimit(old_limit)
+    return json.dumps(value, ensure_ascii=False, **kwargs)
 
 
 def _evidence_to_text(value: Any) -> str | None:
@@ -233,12 +316,6 @@ def _build_payload(
 ) -> dict[str, Any]:
     finding_value = raw_data.get("finding")
     finding: dict[str, Any] = dict(finding_value) if isinstance(finding_value, dict) else {}
-    raw_finding_sha = finding.get("verification_sha256")
-    sha_rejected = (
-        raw_finding_sha is not None
-        and raw_finding_sha != ""
-        and _normalize_sha256(raw_finding_sha) is None
-    )
     for key in (
         "evidence_json",
         "verification_script",
@@ -273,6 +350,7 @@ def _build_payload(
     }
     if stale and stale_reason is not None:
         payload["stale_reason"] = stale_reason
+    initial_payload_keys = frozenset(payload)
 
     reserved_keys = frozenset(payload) | {
         "stale_reason",
@@ -289,21 +367,30 @@ def _build_payload(
             unknown_keys.append(key)
 
     truncated_fields = _TruncatedFields()
-    if sha_rejected:
-        truncated_fields.add("verification_sha256")
     excluded_keys = _FIXED_METADATA_KEYS | {
         "verification_script",
         "verification_output",
         "evidence_json",
     }
     item_limit = min(MAX_DETAIL_COLLECTION_ITEMS, max(10, max_chars))
+    used_top_keys = set(initial_payload_keys)
     for key in list(payload):
         if key in excluded_keys:
             continue
-        payload[key] = _sanitize_value(
-            payload[key],
+        value = payload.pop(key)
+        if key in initial_payload_keys:
+            safe_key = key
+        else:
+            base_key = key[:max_chars] if len(key) > max_chars else key
+            safe_key = _unique_key(base_key, max_chars, used_top_keys)
+            used_top_keys.add(safe_key)
+            if safe_key != key:
+                truncated_fields.add(safe_key)
+                unknown_keys[:] = [safe_key if k == key else k for k in unknown_keys]
+        payload[safe_key] = _sanitize_value(
+            value,
             max_chars,
-            key,
+            safe_key,
             truncated_fields,
             item_limit=item_limit,
         )
@@ -337,14 +424,40 @@ def _build_payload(
     if _serialized_size() > MAX_DETAIL_SERIALIZED_CHARS:
         truncated = True
         for key in reversed(unknown_keys):
-            payload.pop(key, None)
-            truncated_fields.add(key)
-        for key in ("verification_script", "verification_output", "evidence_json"):
             if _serialized_size() <= MAX_DETAIL_SERIALIZED_CHARS:
                 break
-            if isinstance(payload.get(key), str) and payload[key]:
-                payload[key] = ""
-                truncated_fields.add(key)
+            payload.pop(key, None)
+            truncated_fields.add(key)
+        big_text_keys = [
+            key
+            for key in ("verification_script", "verification_output", "evidence_json")
+            if isinstance(payload.get(key), str)
+        ]
+        big_text_keys.sort(key=lambda key: len(payload[key]), reverse=True)
+        for key in big_text_keys:
+            truncated_fields.add(key)
+        payload["truncated"] = True
+        if truncated_fields.fields:
+            payload["truncated_fields"] = truncated_fields.fields
+        if _serialized_size() > MAX_DETAIL_SERIALIZED_CHARS and big_text_keys:
+            for _ in range(3):
+                excess = _serialized_size() - MAX_DETAIL_SERIALIZED_CHARS
+                if excess <= 0:
+                    break
+                total_big_chars = sum(len(payload[key]) for key in big_text_keys)
+                if total_big_chars == 0:
+                    break
+                remaining = excess
+                for index, key in enumerate(big_text_keys):
+                    text_len = len(payload[key])
+                    share = (
+                        remaining
+                        if index == len(big_text_keys) - 1
+                        else min(text_len, excess * text_len // total_big_chars)
+                    )
+                    new_len = max(0, text_len - share)
+                    payload[key] = payload[key][:new_len]
+                    remaining -= text_len - new_len
         for key in ("stale_reason", "fetched_at"):
             if _serialized_size() <= MAX_DETAIL_SERIALIZED_CHARS:
                 break
@@ -364,6 +477,25 @@ def _build_payload(
     if _serialized_size() > MAX_DETAIL_SERIALIZED_CHARS:
         payload["truncated"] = True
         payload["truncated_fields"] = ["... (fields omitted)"]
+    for fallback_key in [
+        *unknown_keys,
+        "sibling_findings",
+        "linked_papers",
+        "reviews",
+        "paper",
+        "verification_script",
+        "verification_output",
+        "evidence_json",
+    ]:
+        if _serialized_size() <= MAX_DETAIL_SERIALIZED_CHARS:
+            break
+        if isinstance(payload.get(fallback_key), str):
+            payload[fallback_key] = ""
+        elif fallback_key in payload:
+            payload[fallback_key] = (
+                [] if fallback_key in {"sibling_findings", "linked_papers", "reviews"} else {}
+            )
+        payload["truncated"] = True
     return payload
 
 
@@ -403,6 +535,12 @@ def _build_from_cache(
         return None
     raw_data = _loads_strict(raw_json)
     if not isinstance(raw_data, dict):
+        return None
+    cached_finding = raw_data.get("finding")
+    if not isinstance(cached_finding, dict):
+        return None
+    cached_id = cached_finding.get("id")
+    if not isinstance(cached_id, int) or isinstance(cached_id, bool) or cached_id != finding_id:
         return None
     stored_strings: list[str | None] = []
     for index in (0, 1, 2, 3, 4):
@@ -468,10 +606,12 @@ def get_finding_detail(
     ).fetchone()
 
     cache_valid = False
+    stale_usable = False
     if cache_row is not None and isinstance(cache_row[6], str):
         try:
             fetched_dt = config.parse_utc_iso(cache_row[6])
             age_seconds = (current_time - fetched_dt).total_seconds()
+            stale_usable = age_seconds >= 0.0
             within_ttl = 0.0 <= age_seconds <= config.DETAIL_TTL_HOURS * 3600.0
             after_sync = True
             state = db.get_sync_state(conn)
@@ -481,6 +621,7 @@ def get_finding_detail(
             cache_valid = within_ttl and after_sync
         except (ValueError, OverflowError):
             cache_valid = False
+            stale_usable = False
 
     if cache_valid and cache_row is not None:
         cached = _build_from_cache(
@@ -504,7 +645,7 @@ def get_finding_detail(
             reason = f"network_error ({exc.message})"
         elif isinstance(exc, RpcHttpError) and 500 <= exc.status_code <= 599:
             reason = f"upstream_http_error ({exc.status_code})"
-        if reason is not None and cache_row is not None:
+        if reason is not None and cache_row is not None and stale_usable:
             tombstone_row = _get_tombstone_row(conn, finding_id)
             if tombstone_row is not None:
                 return _tombstoned_payload(finding_id, tombstone_row)
@@ -523,8 +664,18 @@ def get_finding_detail(
 
     if not _validate_json_value(data):
         raise SchemaChangedError(
-            "findings.get response contains non-finite numbers or invalid text"
+            "findings.get response contains non-finite numbers, invalid text, "
+            "or exceeds maximum nesting depth"
         )
+    upstream_finding = data.get("finding")
+    upstream_id = upstream_finding.get("id") if isinstance(upstream_finding, dict) else None
+    if (
+        not isinstance(upstream_finding, dict)
+        or not isinstance(upstream_id, int)
+        or isinstance(upstream_id, bool)
+        or upstream_id != finding_id
+    ):
+        raise SchemaChangedError("findings.get response has invalid or mismatched finding object")
     tombstone_row = _get_tombstone_row(conn, finding_id)
     if tombstone_row is not None:
         return _tombstoned_payload(finding_id, tombstone_row)
