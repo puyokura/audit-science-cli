@@ -21,10 +21,24 @@ PMCID_URL_PREFIX_RE = re.compile(
 )
 PMCID_RE = re.compile(r"^PMC([0-9]+)$")
 
+_HTML_TAG_LOOKAHEAD = (
+    r"</?(?:a|abbr|address|area|article|aside|audio|b|base|bdi|bdo|blockquote|body|"
+    r"br|button|canvas|caption|cite|code|col|colgroup|data|datalist|dd|del|details|"
+    r"dfn|dialog|div|dl|dt|em|fieldset|figcaption|figure|footer|form|h[1-6]|head|"
+    r"header|hgroup|hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|"
+    r"map|mark|menu|meta|meter|nav|noscript|object|ol|optgroup|option|output|p|"
+    r"param|picture|pre|progress|q|rp|rt|ruby|s|samp|script|search|section|select|"
+    r"slot|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|"
+    r"template|textarea|tfoot|th|thead|time|title|tr|track|u|ul|var|video|wbr)"
+    r"(?=[\s/>])"
+)
+
 DOI_EXTRACT_RE = re.compile(
     r"(?i)(?:https?://(?:www\.|dx\.)?doi\.org/|doi:\s*)?"
     r"10\.[0-9]{4,9}(?:/|%2F)"
-    r"(?:(?!</)(?!;PMC[0-9])[^\s\"'{}[\]?#`*,，。；：（）「」『』])+"
+    r"(?:(?!;(?:10\.|https?://|doi:|PMC[0-9]))(?!</)"
+    rf"(?!{_HTML_TAG_LOOKAHEAD})"
+    r"[^\s\"'{}[\]?#`*,，。；：（）「」『』|])+"
 )
 PMCID_EXTRACT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
@@ -34,7 +48,25 @@ PMCID_EXTRACT_RE = re.compile(
 )
 
 _TRAILING_PUNCTUATION = ".,;:)]}>:'\"*!。、，；：）」』"
-_PAIRED_OPENERS = {")": "(", "]": "[", "}": "{", "）": "（", "」": "「", "』": "『"}
+_PAIRED_OPENERS = {
+    ")": "(",
+    "]": "[",
+    "}": "{",
+    ">": "<",
+    "）": "（",
+    "」": "「",
+    "』": "『",
+}
+_DOI_SEPARATOR_ESCAPE_RE = re.compile(r"^(10\.[0-9]{4,9})%2F", re.IGNORECASE)
+_PERCENT_ESCAPE_RUN_RE = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+_FORBIDDEN_DECODED_CHARS = frozenset(_TRAILING_PUNCTUATION) | {
+    "/",
+    "%",
+    "?",
+    "#",
+    "(",
+    ")",
+}
 
 
 class InputTooLargeError(Exception):
@@ -45,25 +77,64 @@ class InvalidInputError(Exception):
     """Raised for missing, unreadable, or binary input files."""
 
 
-def _has_unmatched_opener(value: str, opener: str, closer: str) -> bool:
-    depth = 0
+def _unmatched_prefix_depths(value: str) -> dict[str, list[int]]:
+    """Unmatched-opener depth after each prefix position, keyed by closer."""
+    closer_for_opener = {opener: closer for closer, opener in _PAIRED_OPENERS.items()}
+    active = [closer for closer, opener in _PAIRED_OPENERS.items() if opener in value]
+    depths: dict[str, list[int]] = {closer: [] for closer in active}
+    if not active:
+        return depths
+    current = dict.fromkeys(active, 0)
     for char in value:
-        if char == opener:
-            depth += 1
-        elif char == closer and depth > 0:
-            depth -= 1
-    return depth > 0
+        closer = closer_for_opener.get(char)
+        if closer is not None and closer in current:
+            current[closer] += 1
+        elif char in current and current[char] > 0:
+            current[char] -= 1
+        for cl in active:
+            depths[cl].append(current[cl])
+    return depths
 
 
 def _strip_trailing_punctuation(value: str) -> str:
-    result = value
-    while result and result[-1] in _TRAILING_PUNCTUATION:
-        last = result[-1]
-        opener = _PAIRED_OPENERS.get(last)
-        if opener is not None and _has_unmatched_opener(result[:-1], opener, last):
-            break
-        result = result[:-1]
-    return result
+    if not value or value[-1] not in _TRAILING_PUNCTUATION:
+        return value
+    depths = _unmatched_prefix_depths(value)
+    end = len(value)
+    while end > 0 and value[end - 1] in _TRAILING_PUNCTUATION:
+        last = value[end - 1]
+        if last in depths:
+            # depths[last][i] is the unmatched depth of value[: i + 1].
+            unmatched = depths[last][end - 2] if end >= 2 else 0
+            if unmatched > 0:
+                break
+        end -= 1
+    return value[:end]
+
+
+def _is_safe_decoded_run(text: str) -> bool:
+    return bool(text) and not any(
+        char in _FORBIDDEN_DECODED_CHARS
+        or char.isspace()
+        or unicodedata.category(char) in ("Cc", "Cf")
+        for char in text
+    )
+
+
+def _unquote_doi_candidate(candidate: str) -> str:
+    """Decode non-structural escapes; keep delimiters/trim chars as lowercase %xx."""
+    parts: list[str] = []
+    cursor = 0
+    for match in _PERCENT_ESCAPE_RUN_RE.finditer(candidate):
+        literal = candidate[cursor : match.start()]
+        parts.append(literal.replace("%", "%25") if "%" in literal else literal)
+        run = match.group(0)
+        decoded = unquote(run)
+        parts.append(decoded if _is_safe_decoded_run(decoded) else run.lower())
+        cursor = match.end()
+    literal = candidate[cursor:]
+    parts.append(literal.replace("%", "%25") if "%" in literal else literal)
+    return "".join(parts)
 
 
 def _parentheses_balanced(value: str) -> bool:
@@ -81,7 +152,6 @@ def _parentheses_balanced(value: str) -> bool:
 def normalize_doi(value: str) -> str | None:
     """Normalize a DOI string, returning None when it is not a valid DOI."""
     candidate = value.strip().lstrip("\ufeff").strip()
-    candidate = unquote(candidate)
     while True:
         stripped = DOI_PREFIX_RE.sub("", candidate, count=1)
         if stripped == candidate:
@@ -91,6 +161,8 @@ def normalize_doi(value: str) -> str | None:
     candidate = _strip_trailing_punctuation(candidate)
     candidate = candidate.rstrip("/")
     candidate = _strip_trailing_punctuation(candidate)
+    candidate = _DOI_SEPARATOR_ESCAPE_RE.sub(r"\1/", candidate, count=1)
+    candidate = _unquote_doi_candidate(candidate)
     candidate = candidate.lower()
     if any(unicodedata.category(char) in ("Cc", "Cf") for char in candidate):
         return None
@@ -133,12 +205,9 @@ def _decode_input_bytes(data: bytes, source_name: str) -> str:
     except UnicodeDecodeError:
         if data.startswith(b"\xef\xbb\xbf"):
             raise InvalidInputError(f"Input is not valid UTF-8 text: {source_name}") from None
-        try:
-            return data.decode("shift_jis")
-        except UnicodeDecodeError as sjis_exc:
-            raise InvalidInputError(
-                f"Input is not valid UTF-8 or Shift_JIS text: {source_name}"
-            ) from sjis_exc
+        # ASCII bytes are never consumed as UTF-8 continuation bytes, so replace
+        # mode keeps embedded ASCII DOIs/PMCIDs intact regardless of legacy encoding.
+        return data.decode("utf-8-sig", errors="replace")
 
 
 def read_input_text(path: str) -> tuple[str, str]:
@@ -200,6 +269,13 @@ def extract_identifiers(text: str, source_name: str) -> list[IdentifierInput]:
                     locations=[],
                 )
                 grouped[key] = entry
-            location: Location = {"file": source_name, "line": line_number, "raw": raw}
-            entry.locations.append(location)
+            if len(entry.locations) < config.MAX_LOCATIONS_PER_IDENTIFIER:
+                location: Location = {
+                    "file": source_name,
+                    "line": line_number,
+                    "raw": raw,
+                }
+                entry.locations.append(location)
+            else:
+                entry.locations_truncated = True
     return list(grouped.values())

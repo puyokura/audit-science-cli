@@ -426,7 +426,7 @@ def test_extract_identifiers_large_single_line_is_fast() -> None:
     assert elapsed < 0.5
 
 
-def test_read_shift_jis_and_invalid_utf8(tmp_path: Path) -> None:
+def test_read_shift_jis_and_non_utf8_fallback(tmp_path: Path) -> None:
     shift_jis_path = tmp_path / "refs_sjis.txt"
     shift_jis_path.write_bytes("文献 10.1038/s41586-020-00001\n".encode("shift_jis"))
     text, _ = read_input_text(str(shift_jis_path))
@@ -439,5 +439,135 @@ def test_read_shift_jis_and_invalid_utf8(tmp_path: Path) -> None:
         read_input_text(str(invalid_path))
     invalid_plain_path = tmp_path / "invalid_plain.txt"
     invalid_plain_path.write_bytes(b"\x80 10.1038/x")
+    text_plain, _ = read_input_text(str(invalid_plain_path))
+    assert [item.normalized for item in extract_identifiers(text_plain, "invalid_plain.txt")] == [
+        "10.1038/x"
+    ]
+    invalid_bom_path = tmp_path / "invalid_bom.txt"
+    invalid_bom_path.write_bytes(b"\xef\xbb\xbf\xff 10.1038/s41586-020-00001")
     with pytest.raises(InvalidInputError):
-        read_input_text(str(invalid_plain_path))
+        read_input_text(str(invalid_bom_path))
+
+
+@pytest.mark.parametrize(
+    ("opener", "closer"),
+    [("(", ")"), ("[", "]"), ("{", "}"), ("（", "）"), ("「", "」"), ("『", "』")],
+)
+def test_strip_trailing_punctuation_linear_time(opener: str, closer: str) -> None:
+    bare = "10.1000/foo" + closer * 20_000
+    start = time.perf_counter()
+    assert normalize_doi(bare) == "10.1000/foo"
+    assert time.perf_counter() - start < 0.5
+
+    paired = f"10.1000/a{opener}x{closer}" + closer * 20_000
+    start = time.perf_counter()
+    expected = f"10.1000/a{opener}x{closer}".lower()
+    assert normalize_doi(paired) == expected
+    assert time.perf_counter() - start < 0.5
+
+
+def test_normalize_doi_percent_encoding_canonical_and_idempotent() -> None:
+    assert normalize_doi("10.1000%2Fabc") == "10.1000/abc"
+    expected = {
+        "10.1000/foo%2Fbar": "10.1000/foo%2fbar",
+        "10.1000/foo%252Fbar": "10.1000/foo%252fbar",
+        "10.1000/foo%5D": "10.1000/foo%5d",
+        "10.1000/foo%2E%2E": "10.1000/foo%2e%2e",
+        "10.1000/foo%3Fother": "10.1000/foo%3fother",
+        "10.1000/foo%23other": "10.1000/foo%23other",
+    }
+    for raw, want in expected.items():
+        got = normalize_doi(raw)
+        assert got == want
+        assert got != "10.1000/foo"
+        assert normalize_doi(got) == got
+    assert len(set(expected.values())) == len(expected)
+    assert normalize_doi("https://doi.org/10.1000/foo%3Fother?x=1#frag") == "10.1000/foo%3fother"
+    assert normalize_doi("https://doi.org/10.1000/foo%23other?x=1") == "10.1000/foo%23other"
+    items = extract_identifiers("10.1000/foo%3Fother 10.1000/foo", "refs.txt")
+    assert {item.normalized for item in items} == {
+        "10.1000/foo%3fother",
+        "10.1000/foo",
+    }
+
+
+@pytest.mark.parametrize(
+    ("payload", "want_type", "want_id"),
+    [
+        (
+            b"M\xfcller et al. 2020, 10.1038/s41586-020-00001\n",
+            "doi",
+            "10.1038/s41586-020-00001",
+        ),
+        (b"\x93PMC12345\n", "pmcid", "PMC12345"),
+        (
+            "① 髙橋 10.1038/s41586-020-00001\n".encode("cp932"),
+            "doi",
+            "10.1038/s41586-020-00001",
+        ),
+    ],
+)
+def test_non_utf8_legacy_encodings_keep_ascii_identifiers(
+    tmp_path: Path,
+    payload: bytes,
+    want_type: str,
+    want_id: str,
+) -> None:
+    path = tmp_path / "legacy.txt"
+    path.write_bytes(payload)
+    text, name = read_input_text(str(path))
+    items = extract_identifiers(text, name)
+    assert (want_type, want_id) in {(item.identifier_type, item.normalized) for item in items}
+
+
+def test_extract_doi_markdown_semicolon_and_html_boundaries() -> None:
+    text = "\n".join(
+        [
+            "|10.1038/s41586-020-00001|PMC12345|",
+            "10.1038/s41586-020-00001;10.1016/j.cell.2020.01.001",
+            "10.1038/s41586-020-00001;https://doi.org/10.1016/j.cell.2020.01.001",
+            "10.1038/s41586-020-00001;doi:10.1016/j.cell.2020.01.001",
+            "10.1038/s41586-020-00001;http://example.org/x",
+            "10.1038/s41586-020-00001<br>PMC12345",
+            "10.1038/s41586-020-00001<p>PMC12345</p>",
+            "10.1002/(SICI)1097-0142(1999)85:1<1::AID-CNCR1>3.0.CO;2-4",
+        ]
+    )
+    items = extract_identifiers(text, "refs.md")
+    by_key = {(item.identifier_type, item.normalized): item for item in items}
+    assert len(by_key[("doi", "10.1038/s41586-020-00001")].locations) == 7
+    assert len(by_key[("pmcid", "PMC12345")].locations) == 3
+    assert ("doi", "10.1016/j.cell.2020.01.001") in by_key
+    assert (
+        "doi",
+        "10.1002/(sici)1097-0142(1999)85:1<1::aid-cncr1>3.0.co;2-4",
+    ) in by_key
+    assert all("|PMC" not in (item.normalized or "") for item in items)
+
+
+def test_extract_preserves_sici_angle_segments_and_strips_known_html_tags() -> None:
+    items = extract_identifiers(
+        "10.1000/sici<234>\n10.1000/abc<def>\n10.1000/plain<br>PMC12345\n"
+        "<div>10.1038/s41586-020-00001<cite>Nature</cite></div>\n"
+        "10.1038/s41586-020-00001<time>2020</time>",
+        "refs.md",
+    )
+    by_key = {(item.identifier_type, item.normalized) for item in items}
+    assert ("doi", "10.1000/sici<234>") in by_key
+    assert ("doi", "10.1000/abc<def>") in by_key
+    assert ("doi", "10.1000/plain") in by_key
+    assert ("pmcid", "PMC12345") in by_key
+    assert ("doi", "10.1038/s41586-020-00001") in by_key
+    assert normalize_doi("10.1000/sici<234>") == "10.1000/sici<234>"
+
+
+def test_extract_identifiers_caps_locations_and_sets_flag() -> None:
+    limit = config.MAX_LOCATIONS_PER_IDENTIFIER
+    exact = extract_identifiers("\n".join(["10.1038/s41586-020-00001"] * limit), "refs.txt")
+    assert len(exact[0].locations) == limit
+    assert exact[0].locations_truncated is False
+
+    items = extract_identifiers("10.1038/s41586-020-00001\n" * 100_000, "refs.txt")
+    assert len(items) == 1
+    assert len(items[0].locations) <= config.MAX_LOCATIONS_PER_IDENTIFIER
+    assert items[0].locations_truncated is True

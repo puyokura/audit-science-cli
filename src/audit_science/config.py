@@ -30,6 +30,10 @@ MAX_INPUT_FILE_BYTES = 10_485_760
 DEFAULT_GET_MAX_CHARS = 20_000
 DEFAULT_SEARCH_LIMIT = 20
 MAX_SEARCH_LIMIT = 100
+MAX_LOCATIONS_PER_IDENTIFIER = 100
+MAX_CHECK_IDENTIFIERS = 5000
+MAX_TEXT_FIELD_CHARS = 100_000
+VALID_SEVERITIES = ("critical", "high", "medium", "low")
 
 SCOPE_NOTE = (
     "Matches are checked against the audit.science public findings list snapshot "
@@ -98,7 +102,13 @@ def parse_utc_iso(value: str) -> datetime:
     text = value.strip()
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(text)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid ISO-8601 timestamp: {value!r}") from exc
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError as exc:
+        raise ValueError(f"Timestamp out of range: {value!r}") from exc

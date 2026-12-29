@@ -75,3 +75,4 @@ class IdentifierInput:
     raw: str
     normalized: str | None
     locations: list[Location] = field(default_factory=list)
+    locations_truncated: bool = False
