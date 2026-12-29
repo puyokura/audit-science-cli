@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -155,57 +156,89 @@ def _connect_readonly(path: Path, *, immutable: bool) -> sqlite3.Connection:
     uri = f"{path.resolve().as_uri()}?mode=ro"
     if immutable:
         uri += "&immutable=1"
-    try:
-        conn = sqlite3.connect(uri, uri=True, isolation_level=None)
-    except sqlite3.OperationalError as exc:
-        raise IndexAccessError(f"Cannot open index database {path}: {exc}") from exc
+    conn = sqlite3.connect(uri, uri=True, isolation_level=None)
     try:
         _apply_readonly_pragmas(conn)
-    except sqlite3.OperationalError as exc:
-        conn.close()
-        raise IndexAccessError(f"Cannot access index database {path}: {exc}") from exc
     except Exception:
         conn.close()
         raise
     return conn
 
 
+def _ensure_parent_dir(path: Path) -> None:
+    parent = path.parent
+    if parent.exists():
+        return
+    parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+
+
+def _chmod_private(path: Path, mode: int = 0o600) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 @contextmanager
 def _create_lock(path: Path) -> Iterator[None]:
-    if sys.platform == "win32":
-        yield
-        return
-    import fcntl
-
-    lock_path = Path(f"{path}.lock")
-    with lock_path.open("a+b") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    _ensure_parent_dir(path)
+    lock_path = Path(f"{path}.init.lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
         try:
-            yield
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        if sys.platform == "win32":
+            import msvcrt
+
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _probe_metadata(conn: sqlite3.Connection, path: Path) -> tuple[int, int, set[str]]:
-    try:
-        row = conn.execute("PRAGMA application_id").fetchone()
-        version_row = conn.execute("PRAGMA user_version").fetchone()
-        tables = {
-            str(table_row[0])
-            for table_row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            ).fetchall()
-        }
-    except sqlite3.OperationalError as exc:
-        raise IndexAccessError(f"Cannot read index database {path}: {exc}") from exc
-    except sqlite3.DatabaseError as exc:
-        raise ForeignDatabaseError(f"Not a usable audit-science database: {path}") from exc
+    row = conn.execute("PRAGMA application_id").fetchone()
+    version_row = conn.execute("PRAGMA user_version").fetchone()
+    tables = {
+        str(table_row[0])
+        for table_row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    }
     if row is None or version_row is None:
         raise ForeignDatabaseError(f"Not a usable audit-science database: {path}")
     return int(row[0]), int(version_row[0]), tables
 
 
 def _initialize_new(path: Path) -> sqlite3.Connection:
+    _ensure_parent_dir(path)
     conn = sqlite3.connect(str(path), isolation_level=None)
     try:
         _apply_pragmas(conn)
@@ -215,12 +248,14 @@ def _initialize_new(path: Path) -> sqlite3.Connection:
     except Exception:
         conn.close()
         raise
+    _chmod_private(path)
     return conn
 
 
 def _backup_database(path: Path) -> Path:
     backup_path = Path(f"{path}.bak")
     os.replace(path, backup_path)
+    _chmod_private(backup_path)
     for suffix in ("-wal", "-shm"):
         sidecar = Path(f"{path}{suffix}")
         if sidecar.exists():
@@ -244,11 +279,28 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
     if not create:
         if not path.exists() or path.stat().st_size == 0:
             return None
-        wal_path = Path(f"{path}-wal")
-        has_live_wal = wal_path.exists() and wal_path.stat().st_size > 0
-        conn = _connect_readonly(path, immutable=not has_live_wal)
         try:
-            app_id, user_version, tables = _probe_metadata(conn, path)
+            conn = _connect_readonly(path, immutable=False)
+            try:
+                app_id, user_version, tables = _probe_metadata(conn, path)
+            except Exception:
+                conn.close()
+                raise
+        except sqlite3.OperationalError:
+            try:
+                conn = _connect_readonly(path, immutable=True)
+                try:
+                    app_id, user_version, tables = _probe_metadata(conn, path)
+                except Exception:
+                    conn.close()
+                    raise
+            except sqlite3.OperationalError as exc:
+                raise IndexAccessError(f"Cannot open index database {path}: {exc}") from exc
+            except sqlite3.DatabaseError as exc:
+                raise ForeignDatabaseError(f"Not a usable audit-science database: {path}") from exc
+        except sqlite3.DatabaseError as exc:
+            raise ForeignDatabaseError(f"Not a usable audit-science database: {path}") from exc
+        try:
             if app_id == 0 and not tables:
                 conn.close()
                 return None
@@ -269,52 +321,57 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
             raise
         return conn
 
-    if not path.exists() or path.stat().st_size == 0:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with _create_lock(path):
+    _ensure_parent_dir(path)
+    with _create_lock(path):
+        if not path.exists() or path.stat().st_size == 0:
             return _initialize_new(path)
 
-    try:
-        probe = sqlite3.connect(str(path), isolation_level=None)
-    except sqlite3.OperationalError as exc:
-        raise IndexAccessError(f"Cannot open index database {path}: {exc}") from exc
-    except sqlite3.DatabaseError as exc:
-        raise ForeignDatabaseError(f"Not a SQLite database: {path}") from exc
-    try:
-        app_id, user_version, tables = _probe_metadata(probe, path)
-    except Exception:
-        probe.close()
-        raise
-
-    if app_id == 0 and not tables:
-        probe.close()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return _initialize_new(path)
-
-    if app_id != config.APP_ID:
-        probe.close()
-        raise ForeignDatabaseError(
-            f"Database at {path} is not an audit-science index (application_id={app_id})."
-        )
-
-    if user_version == config.SCHEMA_VERSION and not (REQUIRED_TABLES - tables):
         try:
-            _apply_pragmas(probe)
-        except Exception:
-            probe.close()
-            raise
-        return probe
+            probe = sqlite3.connect(str(path), isolation_level=None)
+        except sqlite3.OperationalError as exc:
+            raise IndexAccessError(f"Cannot open index database {path}: {exc}") from exc
+        except sqlite3.DatabaseError as exc:
+            raise ForeignDatabaseError(f"Not a SQLite database: {path}") from exc
+        keep_open = False
+        try:
+            try:
+                app_id, user_version, tables = _probe_metadata(probe, path)
+            except sqlite3.OperationalError as exc:
+                raise IndexAccessError(f"Cannot read index database {path}: {exc}") from exc
+            except sqlite3.DatabaseError as exc:
+                raise ForeignDatabaseError(f"Not a usable audit-science database: {path}") from exc
 
-    # Flush uncheckpointed WAL frames into the main DB file before renaming it.
-    try:
-        probe.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-    finally:
-        probe.close()
+            if app_id == 0 and not tables:
+                probe.close()
+                return _initialize_new(path)
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with _create_lock(path):
-        _backup_database(path)
-        return _initialize_new(path)
+            if app_id != config.APP_ID:
+                raise ForeignDatabaseError(
+                    f"Database at {path} is not an audit-science index (application_id={app_id})."
+                )
+
+            if user_version == config.SCHEMA_VERSION and not (REQUIRED_TABLES - tables):
+                try:
+                    _apply_pragmas(probe)
+                except sqlite3.OperationalError as exc:
+                    raise IndexAccessError(f"Cannot access index database {path}: {exc}") from exc
+                _chmod_private(path)
+                keep_open = True
+                return probe
+
+            # Flush uncheckpointed WAL frames into the main DB file before renaming it.
+            try:
+                probe.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            finally:
+                probe.close()
+            _backup_database(path)
+            return _initialize_new(path)
+        finally:
+            if not keep_open:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
 
 
 def get_sync_state(conn: sqlite3.Connection) -> SyncState:
@@ -360,8 +417,14 @@ def compute_freshness(
     if snapshot_as_of is None:
         return None, None, False
     reference = now if now is not None else config.utc_now()
-    snapshot = config.parse_utc_iso(snapshot_as_of)
-    age_hours = max(0.0, (reference - snapshot).total_seconds() / 3600.0)
+    try:
+        snapshot = config.parse_utc_iso(snapshot_as_of)
+    except ValueError as exc:
+        raise IndexSchemaError(f"Invalid snapshot_as_of timestamp: {snapshot_as_of!r}") from exc
+    delta_seconds = (reference - snapshot).total_seconds()
+    if delta_seconds < 0:
+        raise IndexSchemaError(f"snapshot_as_of is in the future: {snapshot_as_of!r}")
+    age_hours = delta_seconds / 3600.0
     if age_hours > config.INDEX_STALE_AGE_HOURS:
         return age_hours, "stale_index", True
     if age_hours > config.INDEX_WARN_AGE_HOURS:

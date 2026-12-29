@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -227,7 +229,9 @@ def test_schema_version_mismatch_create_false_without_existing_bak(tmp_path: Pat
     assert db_path.read_bytes() == before
     assert db_path.stat().st_mtime_ns == mtime_before
     assert not Path(f"{db_path}.bak").exists()
-    assert sorted(p.name for p in tmp_path.iterdir()) == entries_before
+    after = set(p.name for p in tmp_path.iterdir())
+    allowed_sidecars = {f"{db_path.name}-wal", f"{db_path.name}-shm"}
+    assert after - set(entries_before) <= allowed_sidecars
 
 
 def test_missing_required_table_raises_index_schema_error_for_create_false(
@@ -294,7 +298,9 @@ def test_valid_db_create_false_reads_sync_state_without_modifying_files(
 
     assert db_path.read_bytes() == before
     assert db_path.stat().st_mtime_ns == mtime_before
-    assert sorted(p.name for p in db_path.parent.iterdir()) == dir_before
+    after = set(p.name for p in db_path.parent.iterdir())
+    allowed_sidecars = {f"{db_path.name}-wal", f"{db_path.name}-shm"}
+    assert after - set(dir_before) <= allowed_sidecars
 
 
 def test_foreign_database_with_create_false_raises_and_is_untouched(tmp_path: Path) -> None:
@@ -338,3 +344,103 @@ def test_directory_path_is_reported_as_access_error(tmp_path: Path) -> None:
         db.open_db(tmp_path, create=False)
     with pytest.raises(db.IndexAccessError):
         db.open_db(tmp_path, create=True)
+
+
+def test_readonly_connection_sees_concurrent_writer_updates(tmp_path: Path) -> None:
+    db_path = tmp_path / "index.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.close()
+    ro_conn = db.open_db(db_path, create=False)
+    assert ro_conn is not None
+    rw_conn = db.open_db(db_path, create=True)
+    assert rw_conn is not None
+    try:
+        rw_conn.execute(
+            "UPDATE sync_state SET coverage = 'public_list_snapshot_as_of', snapshot_as_of = ? "
+            "WHERE singleton = 1",
+            ("2026-01-02T03:04:05.000000Z",),
+        )
+        assert db.get_sync_state(ro_conn).coverage == "public_list_snapshot_as_of"
+    finally:
+        ro_conn.close()
+        rw_conn.close()
+
+
+def test_database_and_lock_permissions_ignore_umask(tmp_path: Path) -> None:
+    old_umask = os.umask(0o022)
+    try:
+        db_path = tmp_path / "private" / "index.db"
+        conn = db.open_db(db_path)
+        assert conn is not None
+        conn.close()
+        assert stat.S_IMODE(db_path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+        init_lock = Path(f"{db_path}.init.lock")
+        assert init_lock.exists()
+        assert stat.S_IMODE(init_lock.stat().st_mode) == 0o600
+        assert not Path(f"{db_path}.lock").exists()
+    finally:
+        os.umask(old_umask)
+
+
+def test_concurrent_schema_mismatch_backup_preserves_old_database(tmp_path: Path) -> None:
+    db_path = tmp_path / "versioned.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("CREATE TABLE marker (value TEXT)")
+    conn.execute("INSERT INTO marker (value) VALUES ('old')")
+    conn.execute("PRAGMA user_version = 99")
+    conn.close()
+
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        try:
+            barrier.wait(timeout=5)
+            opened = db.open_db(db_path, create=True)
+            assert opened is not None
+            opened.close()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    assert errors == []
+    backup = sqlite3.connect(str(Path(f"{db_path}.bak")))
+    try:
+        assert backup.execute("SELECT value FROM marker").fetchone()[0] == "old"
+        assert int(backup.execute("PRAGMA user_version").fetchone()[0]) == 99
+    finally:
+        backup.close()
+
+
+def test_concurrent_empty_database_initialization_is_serialized(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty.db"
+    empty = sqlite3.connect(str(db_path))
+    empty.execute("PRAGMA application_id = 0")
+    empty.close()
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        try:
+            barrier.wait(timeout=5)
+            opened = db.open_db(db_path, create=True)
+            assert opened is not None
+            assert db.get_sync_state(opened).coverage == "not_synced"
+            opened.close()
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    assert errors == []
+    assert not Path(f"{db_path}.bak").exists()
