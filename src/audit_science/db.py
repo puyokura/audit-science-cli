@@ -260,6 +260,24 @@ def _ensure_parent_dir(path: Path) -> None:
         os.chmod(parent, 0o700)
 
 
+def _check_parent_chain(path: Path) -> None:
+    parent = path.parent
+    while True:
+        try:
+            parent_stat = parent.stat()
+        except FileNotFoundError:
+            next_parent = parent.parent
+            if next_parent == parent:
+                return
+            parent = next_parent
+            continue
+        except OSError as exc:
+            raise IndexAccessError(f"Cannot access index database parent {parent}: {exc}") from exc
+        if not stat.S_ISDIR(parent_stat.st_mode):
+            raise IndexAccessError(f"Index database parent is not a directory: {parent}")
+        return
+
+
 def _chmod_private(path: Path, mode: int = 0o600) -> None:
     with contextlib.suppress(OSError):
         os.chmod(path, mode)
@@ -480,6 +498,7 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
 
 
 def _open_db(path: Path, *, create: bool) -> sqlite3.Connection | None:
+    _check_parent_chain(path)
     if path.is_dir():
         raise IndexAccessError(f"Index path is a directory: {path}")
 

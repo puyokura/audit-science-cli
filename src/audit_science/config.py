@@ -68,7 +68,10 @@ def get_db_path() -> Path:
     override = os.environ.get("AUDIT_SCIENCE_DB_PATH")
     cleaned_override = override.strip() if override is not None else ""
     if cleaned_override:
-        return Path(cleaned_override).expanduser()
+        expanded = Path(cleaned_override).expanduser()
+        if str(expanded).startswith("~"):
+            raise RuntimeError("Could not determine home directory.")
+        return expanded
     if sys.platform == "win32":
         base = _absolute_env_dir(os.environ.get("LOCALAPPDATA")) or (
             Path.home() / "AppData" / "Local"

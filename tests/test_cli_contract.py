@@ -480,6 +480,15 @@ def test_db_path_env_strips_surrounding_whitespace(
     assert config.get_db_path() == expected
 
 
+def test_unexpanded_tilde_db_path_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Path, "expanduser", lambda self: self)
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", "~audit_science_nosuchuser/index.db")
+    with pytest.raises(RuntimeError):
+        config.get_db_path()
+
+
 def test_invalid_base_url_cli_returns_invalid_base_url(
     db_env: Path,
     monkeypatch: pytest.MonkeyPatch,
