@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,7 +10,12 @@ from typing import Any
 import pytest
 
 from audit_science import cli, config, db
-from audit_science.details import get_finding_detail
+from audit_science.details import (
+    MAX_DETAIL_SERIALIZED_CHARS,
+    MAX_TRUNCATED_FIELDS,
+    get_finding_detail,
+)
+from audit_science.rpc import RpcClient
 
 
 def _run_get(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, Any], str]:
@@ -633,3 +639,49 @@ def test_get_bounds_deep_nested_cache_data(
     assert payload["source"] == "local_cache"
     assert payload["truncated"] is True
     assert len(json.dumps(payload, ensure_ascii=False)) < 100_000
+
+
+def test_get_nested_many_leaves_is_bounded_and_fast(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = fixture_json("finding_get_9113.json")
+    data["extra"] = {f"k{i}": ["x" * 200 for _ in range(100)] for i in range(100)}
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url="http://127.0.0.1:1")
+        monkeypatch.setattr(client, "get_finding", lambda finding_id: data)
+        start = time.perf_counter()
+        payload = get_finding_detail(conn, 9113, max_chars=100, client=client)
+        elapsed = time.perf_counter() - start
+        assert payload["truncated"] is True
+        assert len(json.dumps(payload, ensure_ascii=False)) <= MAX_DETAIL_SERIALIZED_CHARS
+        assert len(payload["truncated_fields"]) <= MAX_TRUNCATED_FIELDS + 1
+        assert elapsed < 1.0
+    finally:
+        conn.close()
+
+
+def test_get_normalizes_malformed_detail_container_types(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", str(audit_server.base_url))
+    data = fixture_json("finding_get_9113.json")
+    data["paper"] = "not-a-dict"
+    data["linked_papers"] = 12345
+    data["sibling_findings"] = None
+    audit_server.add_route("/rpc/findings.get", data)
+    exit_code, payload, _ = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert payload["paper"] == {}
+    assert payload["linked_papers"] == []
+    assert payload["sibling_findings"] == []
+    assert isinstance(payload["reviews"], list)

@@ -16,6 +16,8 @@ from .rpc import RpcClient, RpcHttpError, RpcNetworkError, SchemaChangedError
 MAX_DETAIL_DEPTH = 32
 MAX_DETAIL_COLLECTION_ITEMS = 1000
 MAX_DETAIL_SERIALIZED_CHARS = 100_000
+MAX_TRUNCATED_FIELDS = 100
+MAX_TRUNCATED_PATH_CHARS = 200
 
 _FIXED_METADATA_KEYS = frozenset(
     {
@@ -43,33 +45,47 @@ def _truncate(value: str | None, max_chars: int) -> tuple[str | None, bool]:
     return value, False
 
 
-def _mark_truncated(truncated_fields: list[str], path: str) -> None:
-    if path not in truncated_fields:
-        truncated_fields.append(path)
+class _TruncatedFields:
+    def __init__(self) -> None:
+        self.fields: list[str] = []
+        self._seen: set[str] = set()
+        self._limit_reached = False
+
+    def add(self, path: str) -> None:
+        clipped = path[:MAX_TRUNCATED_PATH_CHARS]
+        if clipped in self._seen:
+            return
+        if len(self.fields) >= MAX_TRUNCATED_FIELDS:
+            if not self._limit_reached:
+                self.fields.append(f"... ({MAX_TRUNCATED_FIELDS} field limit reached)")
+                self._limit_reached = True
+            return
+        self._seen.add(clipped)
+        self.fields.append(clipped)
 
 
 def _sanitize_value(
     value: Any,
     max_chars: int,
     path: str,
-    truncated_fields: list[str],
+    truncated_fields: _TruncatedFields,
     *,
     depth: int = 0,
     item_limit: int = MAX_DETAIL_COLLECTION_ITEMS,
 ) -> Any:
     if isinstance(value, str):
         if len(value) > max_chars:
-            _mark_truncated(truncated_fields, path)
+            truncated_fields.add(path)
             return value[:max_chars]
         return value
     if depth >= MAX_DETAIL_DEPTH:
-        _mark_truncated(truncated_fields, path)
+        truncated_fields.add(path)
         return "[truncated]"
     if isinstance(value, dict):
         result: dict[str, Any] = {}
         for index, (key, item) in enumerate(value.items()):
             if index >= item_limit:
-                _mark_truncated(truncated_fields, path)
+                truncated_fields.add(path)
                 break
             key_text = str(key)
             child_path = f"{path}.{key_text}" if path else key_text
@@ -86,7 +102,7 @@ def _sanitize_value(
         items: list[Any] = []
         for index, item in enumerate(value):
             if index >= item_limit:
-                _mark_truncated(truncated_fields, path)
+                truncated_fields.add(path)
                 break
             items.append(
                 _sanitize_value(
@@ -217,6 +233,14 @@ def _build_payload(
     ):
         finding.pop(key, None)
 
+    paper_value = raw_data.get("paper")
+    linked_value = raw_data.get("linked_papers")
+    sibling_value = raw_data.get("sibling_findings")
+    paper: dict[str, Any] = paper_value if isinstance(paper_value, dict) else {}
+    linked_papers: list[Any] = linked_value if isinstance(linked_value, list) else []
+    sibling_findings: list[Any] = sibling_value if isinstance(sibling_value, list) else []
+    reviews_list: list[Any] = reviews if isinstance(reviews, list) else []
+
     payload: dict[str, Any] = {
         "ok": True,
         "status": "active",
@@ -225,10 +249,10 @@ def _build_payload(
         "fetched_at": fetched_at,
         "stale": stale,
         "finding": finding,
-        "paper": raw_data.get("paper", {}),
-        "linked_papers": raw_data.get("linked_papers", []),
-        "reviews": reviews,
-        "sibling_findings": raw_data.get("sibling_findings", []),
+        "paper": paper,
+        "linked_papers": linked_papers,
+        "reviews": reviews_list,
+        "sibling_findings": sibling_findings,
         "verification_sha256": verification_sha256,
         "untrusted_external_data": True,
         "safety_note": config.SAFETY_NOTE,
@@ -250,7 +274,7 @@ def _build_payload(
             payload[key] = value
             unknown_keys.append(key)
 
-    truncated_fields: list[str] = []
+    truncated_fields = _TruncatedFields()
     excluded_keys = _FIXED_METADATA_KEYS | {
         "verification_script",
         "verification_output",
@@ -268,7 +292,7 @@ def _build_payload(
             item_limit=item_limit,
         )
 
-    truncated = bool(truncated_fields)
+    truncated = bool(truncated_fields.fields)
     if include_script:
         script_value, script_truncated = _truncate(verification_script, max_chars)
         output_value, output_truncated = _truncate(verification_output, max_chars)
@@ -276,35 +300,48 @@ def _build_payload(
         payload["verification_output"] = output_value
         if script_truncated:
             truncated = True
-            truncated_fields.append("verification_script")
+            truncated_fields.add("verification_script")
         if output_truncated:
             truncated = True
-            truncated_fields.append("verification_output")
+            truncated_fields.add("verification_output")
     if include_evidence:
         evidence_value, evidence_truncated = _truncate(evidence_text, max_chars)
         payload["evidence_json"] = evidence_value
         if evidence_truncated:
             truncated = True
-            truncated_fields.append("evidence_json")
+            truncated_fields.add("evidence_json")
+
+    payload["truncated"] = truncated
+    if truncated_fields.fields:
+        payload["truncated_fields"] = truncated_fields.fields
 
     def _serialized_size() -> int:
         return len(_dumps_json(payload, allow_nan=False))
 
     if _serialized_size() > MAX_DETAIL_SERIALIZED_CHARS:
         for key in reversed(unknown_keys):
-            payload.pop(key, None)
-            _mark_truncated(truncated_fields, key)
+            if key in payload:
+                payload.pop(key, None)
+                truncated_fields.add(key)
         truncated = True
+        payload["truncated"] = True
+        if truncated_fields.fields:
+            payload["truncated_fields"] = truncated_fields.fields
         for key in ("sibling_findings", "linked_papers", "reviews", "paper", "finding"):
             if _serialized_size() <= MAX_DETAIL_SERIALIZED_CHARS:
                 break
             if key in payload:
                 payload[key] = {"truncated": True}
-                _mark_truncated(truncated_fields, key)
+                truncated_fields.add(key)
                 truncated = True
+                payload["truncated"] = True
+                if truncated_fields.fields:
+                    payload["truncated_fields"] = truncated_fields.fields
+        if _serialized_size() > MAX_DETAIL_SERIALIZED_CHARS:
+            payload["truncated_fields"] = ["... (fields omitted)"]
     payload["truncated"] = truncated
-    if truncated_fields:
-        payload["truncated_fields"] = truncated_fields
+    if truncated_fields.fields and "truncated_fields" not in payload:
+        payload["truncated_fields"] = truncated_fields.fields
     return payload
 
 
