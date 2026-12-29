@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import sys
@@ -13,6 +14,11 @@ from pathlib import Path
 
 from . import config
 from .models import SyncState
+
+INIT_LOCK_TIMEOUT_SEC = 60.0
+
+_LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EDEADLK})
+_LOCK_CONTENTION_WINERRORS = frozenset({33, 36})
 
 DDL = """
 CREATE TABLE IF NOT EXISTS papers (
@@ -196,12 +202,22 @@ def _create_lock(path: Path) -> Iterator[None]:
         if sys.platform == "win32":
             import msvcrt
 
+            deadline = time.monotonic() + INIT_LOCK_TIMEOUT_SEC
             while True:
                 try:
                     os.lseek(fd, 0, os.SEEK_SET)
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
+                except OSError as exc:
+                    contended = exc.errno in _LOCK_CONTENTION_ERRNOS or (
+                        getattr(exc, "winerror", None) in _LOCK_CONTENTION_WINERRORS
+                    )
+                    if not contended:
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for init lock after {INIT_LOCK_TIMEOUT_SEC:.0f}s"
+                        ) from exc
                     time.sleep(0.05)
             try:
                 yield

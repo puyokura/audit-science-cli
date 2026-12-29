@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import sqlite3
@@ -15,6 +16,10 @@ from pathlib import Path
 from . import config
 
 MAX_RESERVE_WAIT_SEC = 60.0
+OS_LOCK_TIMEOUT_SEC = 60.0
+
+_LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EDEADLK})
+_LOCK_CONTENTION_WINERRORS = frozenset({33, 36})
 
 
 class RateLimitedError(Exception):
@@ -66,12 +71,22 @@ def _acquire_os_lock(fd: int) -> None:
     if sys.platform == "win32":
         import msvcrt
 
+        deadline = time.monotonic() + OS_LOCK_TIMEOUT_SEC
         while True:
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 return
-            except OSError:
+            except OSError as exc:
+                contended = exc.errno in _LOCK_CONTENTION_ERRNOS or (
+                    getattr(exc, "winerror", None) in _LOCK_CONTENTION_WINERRORS
+                )
+                if not contended:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting for file lock after {OS_LOCK_TIMEOUT_SEC:.0f}s"
+                    ) from exc
                 time.sleep(0.05)
     else:
         import fcntl

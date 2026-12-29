@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,7 @@ from conftest import SRC_DIR, ScriptedServer
 from audit_science import config, db
 from audit_science.rate_limit import (
     RateLimitedError,
+    _acquire_os_lock,
     http_request_lock,
     record_circuit_open,
     reserve_slot,
@@ -360,6 +363,7 @@ def test_multi_thread_slow_requests_never_overlap(tmp_path: Path) -> None:
         server_thread.join(timeout=5)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
 def test_http_lock_path_and_permissions(tmp_path: Path) -> None:
     conn = db.open_db(tmp_path / "index.db")
     assert conn is not None
@@ -372,3 +376,110 @@ def test_http_lock_path_and_permissions(tmp_path: Path) -> None:
     assert lock_path.exists()
     assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
     assert not (tmp_path / "index.db.lock").exists()
+
+
+class _Win32LockError(OSError):
+    def __init__(self, err_no: int | None, winerror: int) -> None:
+        if err_no is None:
+            super().__init__("lock violation")
+        else:
+            super().__init__(err_no, os.strerror(err_no))
+        self.winerror = winerror
+
+
+def _make_os_error(err_no: int) -> OSError:
+    return OSError(err_no, os.strerror(err_no))
+
+
+def _install_fake_msvcrt(
+    monkeypatch: pytest.MonkeyPatch, locking: Callable[[int, int, int], None]
+) -> None:
+    fake_msvcrt = type(
+        "_FakeMsvcrt", (), {"LK_NBLCK": 1, "LK_UNLCK": 0, "locking": staticmethod(locking)}
+    )
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+
+@pytest.mark.parametrize("err_no", [errno.EINVAL, errno.EBADF, errno.EIO])
+def test_win32_acquire_os_lock_raises_non_contention_immediately(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, err_no: int
+) -> None:
+    calls: list[int] = []
+
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        calls.append(mode)
+        raise _make_os_error(err_no)
+
+    _install_fake_msvcrt(monkeypatch, fake_locking)
+    monkeypatch.setattr("audit_science.rate_limit.OS_LOCK_TIMEOUT_SEC", 0.2)
+
+    fd = os.open(str(tmp_path / "test.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        with pytest.raises(OSError) as exc_info:
+            _acquire_os_lock(fd)
+    finally:
+        os.close(fd)
+    assert exc_info.value.errno == err_no
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("err_no", [errno.EACCES, errno.EAGAIN, errno.EDEADLK])
+def test_win32_acquire_os_lock_retries_contention_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, err_no: int
+) -> None:
+    attempts = 0
+
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise _make_os_error(err_no)
+
+    _install_fake_msvcrt(monkeypatch, fake_locking)
+
+    fd = os.open(str(tmp_path / "test.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        _acquire_os_lock(fd)
+    finally:
+        os.close(fd)
+    assert attempts == 3
+
+
+@pytest.mark.parametrize("winerror", [33, 36])
+def test_win32_acquire_os_lock_retries_winerror_contention(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, winerror: int
+) -> None:
+    attempts = 0
+
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _Win32LockError(None, winerror)
+
+    _install_fake_msvcrt(monkeypatch, fake_locking)
+
+    fd = os.open(str(tmp_path / "test.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        _acquire_os_lock(fd)
+    finally:
+        os.close(fd)
+    assert attempts == 2
+
+
+def test_win32_acquire_os_lock_times_out_on_persistent_contention(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        raise _make_os_error(errno.EACCES)
+
+    _install_fake_msvcrt(monkeypatch, fake_locking)
+    monkeypatch.setattr("audit_science.rate_limit.OS_LOCK_TIMEOUT_SEC", 0.12)
+
+    fd = os.open(str(tmp_path / "test.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        with pytest.raises(TimeoutError):
+            _acquire_os_lock(fd)
+    finally:
+        os.close(fd)

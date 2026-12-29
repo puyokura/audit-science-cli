@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
 import stat
+import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -264,7 +267,8 @@ def test_missing_required_table_raises_index_schema_error_for_create_false(
 def test_valid_db_create_false_reads_sync_state_without_modifying_files(
     tmp_path: Path,
 ) -> None:
-    db_path = tmp_path / "escaped dir" / "index ?#%日本語.db"
+    filename = "index #%日本語.db" if sys.platform == "win32" else "index ?#%日本語.db"
+    db_path = tmp_path / "escaped dir" / filename
     rw_conn = db.open_db(db_path)
     assert rw_conn is not None
     rw_conn.execute(
@@ -319,6 +323,7 @@ def test_foreign_database_with_create_false_raises_and_is_untouched(tmp_path: Pa
     assert foreign.stat().st_mtime_ns == mtime_before
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
 def test_readonly_file_and_directory_are_readable(tmp_path: Path) -> None:
     readonly_dir = tmp_path / "readonly"
     db_path = readonly_dir / "index.db"
@@ -367,6 +372,7 @@ def test_readonly_connection_sees_concurrent_writer_updates(tmp_path: Path) -> N
         rw_conn.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
 def test_database_and_lock_permissions_ignore_umask(tmp_path: Path) -> None:
     old_umask = os.umask(0o022)
     try:
@@ -444,3 +450,68 @@ def test_concurrent_empty_database_initialization_is_serialized(tmp_path: Path) 
         thread.join(timeout=20)
     assert errors == []
     assert not Path(f"{db_path}.bak").exists()
+
+
+def _install_fake_msvcrt(monkeypatch: pytest.MonkeyPatch, locking: Callable[..., None]) -> None:
+    fake_msvcrt = type(
+        "_FakeMsvcrt", (), {"LK_NBLCK": 1, "LK_UNLCK": 0, "locking": staticmethod(locking)}
+    )
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+
+def test_win32_create_lock_raises_non_contention_immediately(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[int] = []
+
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        calls.append(mode)
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    _install_fake_msvcrt(monkeypatch, fake_locking)
+    monkeypatch.setattr(db, "INIT_LOCK_TIMEOUT_SEC", 0.2)
+
+    with pytest.raises(OSError) as exc_info:
+        with db._create_lock(tmp_path / "index.db"):
+            pytest.fail("lock body must not run when locking fails")
+    assert exc_info.value.errno == errno.EINVAL
+    assert calls == [1]
+
+
+def test_win32_create_lock_retries_contention_and_unlocks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    modes: list[int] = []
+
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        modes.append(mode)
+        if mode == 1 and len(modes) <= 2:
+
+            class _ContendedError(OSError):
+                def __init__(self) -> None:
+                    super().__init__(errno.EACCES, "Permission denied")
+                    self.winerror = 33
+
+            exc = _ContendedError()
+            raise exc
+
+    _install_fake_msvcrt(monkeypatch, fake_locking)
+
+    with db._create_lock(tmp_path / "index.db"):
+        pass
+    assert modes == [1, 1, 1, 0]
+
+
+def test_win32_create_lock_times_out_on_persistent_contention(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+
+    _install_fake_msvcrt(monkeypatch, fake_locking)
+    monkeypatch.setattr(db, "INIT_LOCK_TIMEOUT_SEC", 0.12)
+
+    with pytest.raises(TimeoutError):
+        with db._create_lock(tmp_path / "index.db"):
+            pytest.fail("lock body must not run on timeout")
