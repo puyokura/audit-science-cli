@@ -770,3 +770,77 @@ def test_sync_total_pages_safety_limit(
         assert db.get_sync_state(conn).coverage == "not_synced"
     finally:
         conn.close()
+
+
+def test_sync_same_paper_key_preserves_non_null_fields_and_flags(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_base_url(monkeypatch, audit_server)
+    base = fixture_json("findings_list_page1.json")["items"][1]
+    rich = dict(base)
+    rich.update(
+        {
+            "id": 9501,
+            "paper_id": "PMC7654321",
+            "paper_doi": "10.1038/s41586-020-00001",
+            "paper_title": "Shared Paper Title",
+            "journal_canonical": "Journal of Testing",
+            "field_canonical": "biology",
+            "year": 2021,
+            "citations": 42,
+            "pubpeer_url": "https://pubpeer.com/publications/SHARED",
+            "is_retracted": True,
+        }
+    )
+    sparse = dict(rich)
+    sparse.update(
+        {
+            "id": 9502,
+            "title": "Second finding on the same paper",
+            "paper_title": "",
+            "journal_canonical": "",
+            "journal": "",
+            "field_canonical": "",
+            "field": "",
+            "paper_doi": None,
+            "year": None,
+            "citations": None,
+            "pubpeer_url": None,
+            "is_retracted": False,
+        }
+    )
+    _configure_routes(audit_server, fixture_json, pages=[_page([rich, sparse], total=2)])
+
+    result = _sync_direct(db_env)
+    assert result["ok"] is True
+    assert result["counts"]["local_active_total"] == 2
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        paper_count = int(conn.execute("SELECT COUNT(*) FROM papers").fetchone()[0])
+        assert paper_count == 1
+        row = conn.execute(
+            "SELECT paper_key, pmcid, doi_normalized, title, journal, field, year, "
+            "citations, is_retracted, pubpeer_url FROM papers WHERE paper_key = ?",
+            ("PMC7654321",),
+        ).fetchone()
+        assert row is not None
+        assert tuple(row) == (
+            "PMC7654321",
+            "PMC7654321",
+            "10.1038/s41586-020-00001",
+            "Shared Paper Title",
+            "Journal of Testing",
+            "biology",
+            2021,
+            42,
+            1,
+            "https://pubpeer.com/publications/SHARED",
+        )
+    finally:
+        conn.close()

@@ -48,17 +48,20 @@ def _upsert_records(
             fetched_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(paper_key) DO UPDATE SET
-            pmcid = excluded.pmcid,
-            doi_normalized = excluded.doi_normalized,
-            title = excluded.title,
-            journal = excluded.journal,
-            field = excluded.field,
-            year = excluded.year,
-            citations = excluded.citations,
-            has_correction = excluded.has_correction,
-            has_expression_of_concern = excluded.has_expression_of_concern,
-            is_retracted = excluded.is_retracted,
-            pubpeer_url = excluded.pubpeer_url,
+            pmcid = COALESCE(excluded.pmcid, papers.pmcid),
+            doi_normalized = COALESCE(excluded.doi_normalized, papers.doi_normalized),
+            title = COALESCE(NULLIF(excluded.title, ''), papers.title),
+            journal = COALESCE(NULLIF(excluded.journal, ''), papers.journal),
+            field = COALESCE(NULLIF(excluded.field, ''), papers.field),
+            year = COALESCE(excluded.year, papers.year),
+            citations = COALESCE(excluded.citations, papers.citations),
+            has_correction = MAX(excluded.has_correction, papers.has_correction),
+            has_expression_of_concern = MAX(
+                excluded.has_expression_of_concern,
+                papers.has_expression_of_concern
+            ),
+            is_retracted = MAX(excluded.is_retracted, papers.is_retracted),
+            pubpeer_url = COALESCE(excluded.pubpeer_url, papers.pubpeer_url),
             fetched_at = excluded.fetched_at,
             updated_at = excluded.updated_at
     """
