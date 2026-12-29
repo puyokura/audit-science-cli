@@ -588,3 +588,34 @@ def test_check_enforces_display_and_total_output_limits(
     assert len(compact["summary"].values()) >= 4
     assert len(json.dumps(compact, ensure_ascii=False)) <= 300_000
     assert len(json.dumps(compact, ensure_ascii=True)) <= 300_000
+
+
+# --- Issue #95: reject unknown identifier_type ---
+
+
+@pytest.mark.parametrize("identifier_type", ["pmid", "PMCID", "DOI", "isbn", ""])
+@pytest.mark.parametrize("normalized", [None, "PMC1234567"])
+def test_check_identifiers_rejects_unknown_identifier_type(
+    synced_index: Path, identifier_type: str, normalized: str | None
+) -> None:
+    conn = db.open_db(synced_index, create=False)
+    assert conn is not None
+    try:
+        inputs = [
+            IdentifierInput(
+                identifier_type="doi",
+                raw="10.1038/s41586-020-00001",
+                normalized="10.1038/s41586-020-00001",
+                locations=[],
+            ),
+            IdentifierInput(
+                identifier_type=identifier_type,
+                raw="12345",
+                normalized=normalized,
+                locations=[],
+            ),
+        ]
+        with pytest.raises(ValueError, match="identifier_type"):
+            check_identifiers(conn, inputs)
+    finally:
+        conn.close()

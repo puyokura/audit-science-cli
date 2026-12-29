@@ -309,8 +309,12 @@ def _require_str(value: Any, field: str) -> str:
     return _ensure_utf8(value, field)
 
 
-def _optional_str(value: Any, default: str = "") -> str:
-    return _ensure_utf8(value, "optional string") if isinstance(value, str) else default
+def _optional_str(value: Any, default: str = "", field: str = "optional string") -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise SchemaChangedError(f"{field} must be a string or null")
+    return _ensure_utf8(value, field)
 
 
 def _optional_str_or_none(value: Any) -> str | None:
@@ -318,7 +322,7 @@ def _optional_str_or_none(value: Any) -> str | None:
 
 
 def _bounded_optional_str(value: Any, field: str, default: str = "") -> str:
-    text = _optional_str(value, default)
+    text = _optional_str(value, default, field)
     if len(text) > config.MAX_TEXT_FIELD_CHARS:
         raise SchemaChangedError(f"{field} exceeds maximum text length")
     return text
@@ -330,18 +334,18 @@ def _optional_int(value: Any, field: str = "optional integer") -> int | None:
     return _ensure_sqlite_int(value, field)
 
 
-def _optional_float(value: Any) -> float | None:
-    if isinstance(value, bool):
+def _optional_float(value: Any, field: str = "optional number") -> float | None:
+    if value is None:
         return None
-    if isinstance(value, (int, float)):
-        try:
-            result = float(value)
-        except OverflowError as exc:
-            raise SchemaChangedError("Numeric field is not finite") from exc
-        if not math.isfinite(result):
-            raise SchemaChangedError("Numeric field is not finite")
-        return result
-    return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SchemaChangedError(f"{field} must be a number or null")
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise SchemaChangedError(f"{field} is not finite") from exc
+    if not math.isfinite(result):
+        raise SchemaChangedError(f"{field} is not finite")
+    return result
 
 
 def _optional_created_at(value: Any) -> str | None:
@@ -422,13 +426,17 @@ def _first_valid_identifier(
     candidates: tuple[Any, ...], normalizer: Callable[[str], str | None]
 ) -> str | None:
     for candidate in candidates:
-        if isinstance(candidate, str):
-            _ensure_utf8(candidate, "identifier")
-            if len(candidate) > config.MAX_TEXT_FIELD_CHARS:
-                raise SchemaChangedError("identifier exceeds maximum text length")
-            normalized = normalizer(candidate)
-            if normalized is not None:
-                return normalized
+        if candidate is not None and not isinstance(candidate, str):
+            raise SchemaChangedError("identifier fields must be a string or null")
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        _ensure_utf8(candidate, "identifier")
+        if len(candidate) > config.MAX_TEXT_FIELD_CHARS:
+            raise SchemaChangedError("identifier exceeds maximum text length")
+        normalized = normalizer(candidate)
+        if normalized is not None:
+            return normalized
     return None
 
 
@@ -471,7 +479,7 @@ def parse_finding_item(item: Any) -> FindingRecord:
     if not field:
         field = _non_blank_optional_str(item.get("field"), "items[].field")
 
-    impact_score = _optional_float(item.get("impact_score"))
+    impact_score = _optional_float(item.get("impact_score"), "items[].impact_score")
     if impact_score is not None and impact_score < 0:
         raise SchemaChangedError("items[].impact_score must not be negative")
 

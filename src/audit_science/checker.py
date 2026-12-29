@@ -137,6 +137,10 @@ def check_identifiers(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Check DOI/PMCID inputs against the local snapshot without any web access."""
+    for item in inputs:
+        if item.identifier_type not in ("doi", "pmcid"):
+            raise ValueError(f"Unsupported identifier_type: {item.identifier_type!r}")
+
     state, fields = freshness_fields(conn, now=now)
     if not db.is_index_ready(state):
         raise IndexNotReadyError("Local index has not been synced yet.")

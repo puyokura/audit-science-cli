@@ -1438,3 +1438,93 @@ def test_gzip_content_length_checked_against_compressed_bytes(
         assert stats.total_papers == 1
     finally:
         conn.close()
+
+
+# --- Issue #95: strict type checks for identifiers and optional fields ---
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("paper_id", 12345),
+        ("paper_id", True),
+        ("paper_id", ["PMC1234567"]),
+        ("pmcid", 999),
+        ("paper_doi", 10.1234),
+        ("doi", 12345),
+        ("doi_normalized", {"value": "10.1000/x"}),
+    ],
+)
+def test_finding_identifier_non_string_rejected(field: str, value: Any) -> None:
+    item = dict(_BASE_ITEM, paper_doi="10.1234/valid")
+    item[field] = value
+    with pytest.raises(SchemaChangedError):
+        parse_finding_item(item)
+
+
+def test_finding_identifier_non_string_does_not_fallback() -> None:
+    with pytest.raises(SchemaChangedError):
+        parse_finding_item(dict(_BASE_ITEM, paper_id=12345, pmcid="PMC999"))
+    with pytest.raises(SchemaChangedError):
+        parse_finding_item(dict(_BASE_ITEM, paper_doi=123, doi="10.1000/fallback"))
+    none_ids = parse_finding_item(
+        dict(_BASE_ITEM, paper_id=None, pmcid=None, paper_doi="10.1000/none-id")
+    )
+    assert none_ids.doi_normalized == "10.1000/none-id" and none_ids.pmcid is None
+
+
+@pytest.mark.parametrize(
+    "value", ["0.95", True, False, [0.5], {"score": 1}, float("nan"), float("inf")]
+)
+def test_impact_score_type_deviation_rejected(value: Any) -> None:
+    with pytest.raises(SchemaChangedError):
+        parse_finding_item(dict(_BASE_ITEM, impact_score=value))
+
+
+def test_impact_score_none_and_numeric_accepted() -> None:
+    assert parse_finding_item(dict(_BASE_ITEM, impact_score=None)).impact_score is None
+    assert parse_finding_item(dict(_BASE_ITEM, impact_score=0)).impact_score == 0.0
+    assert parse_finding_item(dict(_BASE_ITEM, impact_score=0.95)).impact_score == 0.95
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "journal_canonical",
+        "journal",
+        "field_canonical",
+        "field",
+        "issue_type",
+        "conclusion_impact",
+        "impact_grade",
+        "severity",
+        "effective_severity",
+        "summary",
+        "pubpeer_url",
+    ],
+)
+@pytest.mark.parametrize("value", [123, True, ["x"], {"a": 1}])
+def test_optional_string_fields_reject_non_string(field: str, value: Any) -> None:
+    with pytest.raises(SchemaChangedError):
+        parse_finding_item(dict(_BASE_ITEM, **{field: value}))
+
+
+def test_optional_string_fields_none_uses_fallback() -> None:
+    record = parse_finding_item(
+        dict(
+            _BASE_ITEM,
+            severity=None,
+            effective_severity=None,
+            journal_canonical=None,
+            journal="Nature",
+            field_canonical=None,
+            field=None,
+            summary=None,
+            issue_type=None,
+            conclusion_impact=None,
+            impact_grade=None,
+            pubpeer_url=None,
+        )
+    )
+    assert record.journal == "Nature" and record.field == ""
+    assert record.severity == "" and record.summary == "" and record.pubpeer_url is None
