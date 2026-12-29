@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import sqlite3
@@ -176,17 +177,13 @@ def _ensure_parent_dir(path: Path) -> None:
     if parent.exists():
         return
     parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(parent, 0o700)
-    except OSError:
-        pass
 
 
 def _chmod_private(path: Path, mode: int = 0o600) -> None:
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(path, mode)
-    except OSError:
-        pass
 
 
 @contextmanager
@@ -197,10 +194,8 @@ def _create_lock(path: Path) -> Iterator[None]:
     try:
         fchmod = getattr(os, "fchmod", None)
         if fchmod is not None:
-            try:
+            with contextlib.suppress(OSError):
                 fchmod(fd, 0o600)
-            except OSError:
-                pass
         if sys.platform == "win32":
             import msvcrt
 
@@ -293,6 +288,8 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
     ``None``; schema version or required-table mismatches raise dedicated errors.
     """
     path = db_path if db_path is not None else config.get_db_path()
+    if path.is_dir():
+        raise IndexAccessError(f"Index path is a directory: {path}")
 
     if not create:
         if not path.exists() or path.stat().st_size == 0:
@@ -386,10 +383,8 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
             return _initialize_new(path)
         finally:
             if not keep_open:
-                try:
+                with contextlib.suppress(sqlite3.Error):
                     probe.close()
-                except Exception:
-                    pass
 
 
 def get_sync_state(conn: sqlite3.Connection) -> SyncState:

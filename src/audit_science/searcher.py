@@ -14,7 +14,9 @@ VALID_SORTS = ("relevance", "newest", "citations")
 
 def build_fts_query(query: str) -> str | None:
     """Escape whitespace-delimited tokens into an FTS5 AND query."""
-    tokens = query.split()
+    # SQLite FTS5 parses MATCH expressions as C strings; strip NUL bytes so
+    # embedded "\x00" cannot truncate a quoted token into an unterminated string.
+    tokens = query.replace("\x00", " ").split()
     if not tokens:
         return None
     quoted = ['"' + token.replace('"', '""') + '"' for token in tokens]
@@ -39,7 +41,7 @@ def search_findings(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Search active findings using local FTS5 and structured filters."""
-    if query is not None and query.strip() == "":
+    if query is not None and query.replace("\x00", "").strip() == "":
         raise ValueError("query must not be empty or whitespace-only")
     state, fields = freshness_fields(conn, now=now)
     if not db.is_index_ready(state):
