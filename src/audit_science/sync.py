@@ -36,6 +36,26 @@ class SyncIncompleteError(Exception):
         )
 
 
+class SyncStaleError(Exception):
+    """Raised when a newer sync has already updated the index before this sync applies."""
+
+    def __init__(self, existing_started_at: str, sync_started_at: str) -> None:
+        self.existing_started_at = existing_started_at
+        self.sync_started_at = sync_started_at
+        super().__init__(
+            f"Sync started at {sync_started_at} is older than the last applied sync "
+            f"started at {existing_started_at}; refusing to overwrite newer index"
+        )
+
+
+def _first_non_empty(values: list[str]) -> str:
+    return next((value for value in values if value != ""), "")
+
+
+def _first_non_null_int(values: list[int | None]) -> int | None:
+    return next((value for value in values if value is not None), None)
+
+
 def _upsert_records(
     conn: sqlite3.Connection,
     records: list[FindingRecord],
@@ -48,20 +68,17 @@ def _upsert_records(
             fetched_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(paper_key) DO UPDATE SET
-            pmcid = COALESCE(excluded.pmcid, papers.pmcid),
-            doi_normalized = COALESCE(excluded.doi_normalized, papers.doi_normalized),
-            title = COALESCE(NULLIF(excluded.title, ''), papers.title),
-            journal = COALESCE(NULLIF(excluded.journal, ''), papers.journal),
-            field = COALESCE(NULLIF(excluded.field, ''), papers.field),
-            year = COALESCE(excluded.year, papers.year),
-            citations = COALESCE(excluded.citations, papers.citations),
-            has_correction = MAX(excluded.has_correction, papers.has_correction),
-            has_expression_of_concern = MAX(
-                excluded.has_expression_of_concern,
-                papers.has_expression_of_concern
-            ),
-            is_retracted = MAX(excluded.is_retracted, papers.is_retracted),
-            pubpeer_url = COALESCE(excluded.pubpeer_url, papers.pubpeer_url),
+            pmcid = excluded.pmcid,
+            doi_normalized = excluded.doi_normalized,
+            title = excluded.title,
+            journal = excluded.journal,
+            field = excluded.field,
+            year = excluded.year,
+            citations = excluded.citations,
+            has_correction = excluded.has_correction,
+            has_expression_of_concern = excluded.has_expression_of_concern,
+            is_retracted = excluded.is_retracted,
+            pubpeer_url = excluded.pubpeer_url,
             fetched_at = excluded.fetched_at,
             updated_at = excluded.updated_at
     """
@@ -87,26 +104,36 @@ def _upsert_records(
             fetched_at = excluded.fetched_at,
             tombstoned_at = NULL
     """
+    records_by_paper: dict[str, list[FindingRecord]] = {}
     for record in records:
+        records_by_paper.setdefault(record.paper_key, []).append(record)
+
+    # Aggregate metadata within this snapshot only, then overwrite papers rows so
+    # values and flags cleared upstream do not survive from previous syncs.
+    for paper_key, group in records_by_paper.items():
         conn.execute(
             paper_sql,
             (
-                record.paper_key,
-                record.pmcid,
-                record.doi_normalized,
-                record.paper_title,
-                record.journal,
-                record.field,
-                record.year,
-                record.citations,
-                int(record.has_correction),
-                int(record.has_expression_of_concern),
-                int(record.is_retracted),
-                record.pubpeer_url,
+                paper_key,
+                _first_non_empty([r.pmcid for r in group if r.pmcid is not None]) or None,
+                _first_non_empty([r.doi_normalized for r in group if r.doi_normalized is not None])
+                or None,
+                _first_non_empty([r.paper_title for r in group]),
+                _first_non_empty([r.journal for r in group]),
+                _first_non_empty([r.field for r in group]),
+                _first_non_null_int([r.year for r in group]),
+                _first_non_null_int([r.citations for r in group]),
+                int(any(r.has_correction for r in group)),
+                int(any(r.has_expression_of_concern for r in group)),
+                int(any(r.is_retracted for r in group)),
+                _first_non_empty([r.pubpeer_url for r in group if r.pubpeer_url is not None])
+                or None,
                 fetched_at,
                 fetched_at,
             ),
         )
+
+    for record in records:
         conn.execute(
             finding_sql,
             (
@@ -193,6 +220,25 @@ def sync_index(
 
     conn.execute("BEGIN IMMEDIATE")
     try:
+        stale_row = conn.execute(
+            "SELECT last_sync_started_at FROM sync_state WHERE singleton = 1"
+        ).fetchone()
+        existing_started_at = (
+            str(stale_row[0]) if stale_row is not None and stale_row[0] is not None else None
+        )
+        if existing_started_at is not None:
+            try:
+                existing_started_dt = config.parse_utc_iso(existing_started_at)
+                sync_started_dt = config.parse_utc_iso(sync_started_at)
+            except ValueError as exc:
+                conn.rollback()
+                raise db.IndexSchemaError(
+                    "sync_state.last_sync_started_at is not a valid ISO-8601 timestamp"
+                ) from exc
+            if existing_started_dt > sync_started_dt:
+                conn.rollback()
+                raise SyncStaleError(existing_started_at, sync_started_at)
+
         existing_ids = {int(row[0]) for row in conn.execute("SELECT id FROM findings").fetchall()}
         active_existing_ids = {
             int(row[0])
@@ -245,16 +291,26 @@ def sync_index(
         )
         conn.execute(
             """
-            UPDATE sync_state SET
+            INSERT INTO sync_state (
+                singleton,
+                coverage,
+                snapshot_as_of,
+                last_sync_started_at,
+                last_sync_finished_at,
+                upstream_confirmed_total,
+                upstream_public_list_total,
+                local_active_total,
+                local_tombstoned_total
+            ) VALUES (1, 'public_list_snapshot_as_of', ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(singleton) DO UPDATE SET
                 coverage = 'public_list_snapshot_as_of',
-                snapshot_as_of = ?,
-                last_sync_started_at = ?,
-                last_sync_finished_at = ?,
-                upstream_confirmed_total = ?,
-                upstream_public_list_total = ?,
-                local_active_total = ?,
-                local_tombstoned_total = ?
-            WHERE singleton = 1
+                snapshot_as_of = excluded.snapshot_as_of,
+                last_sync_started_at = excluded.last_sync_started_at,
+                last_sync_finished_at = excluded.last_sync_finished_at,
+                upstream_confirmed_total = excluded.upstream_confirmed_total,
+                upstream_public_list_total = excluded.upstream_public_list_total,
+                local_active_total = excluded.local_active_total,
+                local_tombstoned_total = excluded.local_tombstoned_total
             """,
             (
                 sync_started_at,

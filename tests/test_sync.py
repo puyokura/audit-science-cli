@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -9,8 +10,14 @@ from typing import Any
 import pytest
 
 from audit_science import cli, config, db
-from audit_science.rpc import RpcClient
-from audit_science.sync import SyncCountDropError, SyncIncompleteError, sync_index
+from audit_science.models import FindingRecord, FindingsPage, StatsOverview
+from audit_science.rpc import RpcClient, parse_finding_item
+from audit_science.sync import (
+    SyncCountDropError,
+    SyncIncompleteError,
+    SyncStaleError,
+    sync_index,
+)
 
 
 def _configure_routes(
@@ -26,10 +33,7 @@ def _configure_routes(
         stats if stats is not None else fixture_json("stats_overview.json"),
     )
     if pages is None:
-        pages = [
-            fixture_json("findings_list_page1.json"),
-            fixture_json("findings_list_page2.json"),
-        ]
+        pages = [fixture_json("findings_list_page1.json")]
     for page in pages:
         server.add_route("/rpc/findings.list", page)
 
@@ -70,9 +74,9 @@ def test_sync_pages_dedupe_and_coverage(
     }
     assert payload["snapshot_as_of"].endswith("Z")
     assert payload["finished_at"].endswith("Z")
-    assert "Syncing page 1/2..." in stderr
-    assert "Syncing page 2/2..." in stderr
-    assert len(audit_server.requests) == 3
+    assert "Syncing page 1/1..." in stderr
+    assert "Syncing page 2/" not in stderr
+    assert len(audit_server.requests) == 2
 
     conn = db.open_db(db_env)
     assert conn is not None
@@ -130,7 +134,6 @@ def test_sync_retries_5xx_and_network_errors(
     audit_server.add_route("/rpc/stats.overview", {"error": "boom"}, status=503)
     audit_server.add_route("/rpc/stats.overview", fixture_json("stats_overview.json"))
     audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page1.json"))
-    audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page2.json"))
     exit_code, payload, _ = _run_sync(capsys)
     assert exit_code == 0
     assert payload["ok"] is True
@@ -144,7 +147,6 @@ def test_sync_retries_5xx_and_network_errors(
     audit_server.add_route("/rpc/stats.overview", b"", status=0)
     audit_server.add_route("/rpc/stats.overview", fixture_json("stats_overview.json"))
     audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page1.json"))
-    audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page2.json"))
     exit_code, payload, _ = _run_sync(capsys)
     assert exit_code == 0
     assert payload["ok"] is True
@@ -316,8 +318,7 @@ def test_sync_twenty_five_percent_drop_is_blocked(
 ) -> None:
     _set_base_url(monkeypatch, audit_server)
     page1 = fixture_json("findings_list_page1.json")
-    page2 = fixture_json("findings_list_page2.json")
-    kept = page1["items"] + [item for item in page2["items"] if item["id"] == 9116]
+    kept = [item for item in page1["items"] if item["id"] != 9115]
     page = {
         "items": kept,
         "total": 3,
@@ -364,8 +365,7 @@ def test_sync_tombstone_and_pmcid_null(
 ) -> None:
     _set_base_url(monkeypatch, audit_server)
     page1 = fixture_json("findings_list_page1.json")
-    page2 = fixture_json("findings_list_page2.json")
-    kept = page1["items"] + [item for item in page2["items"] if item["id"] == 9116]
+    kept = [item for item in page1["items"] if item["id"] != 9115]
     page = {
         "items": kept,
         "total": 3,
@@ -440,12 +440,13 @@ def _sync_direct(
     *,
     force: bool = False,
     progress: Callable[[str], None] | None = None,
+    client: RpcClient | None = None,
 ) -> dict[str, Any]:
     conn = db.open_db(db_path)
     assert conn is not None
     try:
-        client = RpcClient(conn)
-        return sync_index(conn, client=client, force=force, progress=progress)
+        active_client = client if client is not None else RpcClient(conn)
+        return sync_index(conn, client=active_client, force=force, progress=progress)
     finally:
         conn.close()
 
@@ -478,8 +479,21 @@ def test_sync_upstream_total_mismatch_aborts_and_force(
     raw_items = list(base_items)
     for index in range(raw_count - unique_count):
         raw_items.append(dict(base_items[index % unique_count]))
-    page = _page(raw_items, total=total)
-    _configure_routes(audit_server, fixture_json, pages=[page])
+    total_pages = max(1, (total + 99) // 100)
+    pages: list[dict[str, Any]] = []
+    for page_number in range(1, total_pages + 1):
+        chunk = raw_items[(page_number - 1) * 100 : page_number * 100]
+        if page_number == 2 and raw_count <= 100:
+            chunk = []
+        pages.append(
+            _page(
+                chunk,
+                total=total,
+                total_pages=total_pages,
+                page=page_number,
+            )
+        )
+    _configure_routes(audit_server, fixture_json, pages=pages)
 
     with pytest.raises(SyncIncompleteError) as exc_info:
         _sync_direct(synced_index)
@@ -496,14 +510,14 @@ def test_sync_upstream_total_mismatch_aborts_and_force(
     finally:
         conn.close()
 
-    _configure_routes(audit_server, fixture_json, pages=[page])
+    _configure_routes(audit_server, fixture_json, pages=pages)
     result = _sync_direct(synced_index, force=True)
     assert result["ok"] is True
     assert result["counts"]["local_active_total"] == unique_count
     assert _active_finding_count(synced_index) == unique_count
 
     # CLI entry point must also refuse without --force and leave the old index intact.
-    _configure_routes(audit_server, fixture_json, pages=[page])
+    _configure_routes(audit_server, fixture_json, pages=pages)
     exit_code, payload, _ = _run_sync(capsys)
     assert exit_code == 1
     assert payload["ok"] is False
@@ -551,13 +565,13 @@ def test_sync_total_pages_increases_and_empty_page_stops(
     _set_base_url(monkeypatch, audit_server)
     items = _unique_items(fixture_json, 5)
     pages = [
-        _page(items[0:2], total=5, total_pages=2, page=1),
-        _page(items[2:4], total=5, total_pages=3, page=2),
-        _page(items[4:5], total=5, total_pages=3, page=3),
+        _page(items[0:2], total=150, total_pages=2, page=1),
+        _page(items[2:4], total=250, total_pages=3, page=2),
+        _page(items[4:5], total=250, total_pages=3, page=3),
     ]
     _configure_routes(audit_server, fixture_json, pages=pages)
     messages: list[str] = []
-    result = _sync_direct(db_env, progress=messages.append)
+    result = _sync_direct(db_env, force=True, progress=messages.append)
     assert result["counts"]["local_active_total"] == 5
     assert "Syncing page 3/3..." in messages
     list_requests = [
@@ -570,8 +584,8 @@ def test_sync_total_pages_increases_and_empty_page_stops(
         audit_server,
         fixture_json,
         pages=[
-            _page(items[0:2], total=2, total_pages=5, page=1),
-            _page([], total=2, total_pages=5, page=2),
+            _page(items[0:2], total=250, total_pages=3, page=1),
+            _page([], total=250, total_pages=3, page=2),
         ],
     )
     messages = []
@@ -665,8 +679,7 @@ def test_sync_removes_orphan_papers_and_counts_tombstone_revival_as_updated(
 
     # First tombstone one finding while moving another finding to a PMCID paper_key.
     page1 = fixture_json("findings_list_page1.json")
-    page2 = fixture_json("findings_list_page2.json")
-    kept = [dict(item) for item in page1["items"] + page2["items"] if item["id"] != 9115]
+    kept = [dict(item) for item in page1["items"] if item["id"] != 9115]
     kept[0]["paper_id"] = "PMC123456789"
     _configure_routes(
         audit_server, fixture_json, pages=[_page(kept, total=len(kept), total_pages=1)]
@@ -679,7 +692,7 @@ def test_sync_removes_orphan_papers_and_counts_tombstone_revival_as_updated(
     assert messages and all("/" in msg for msg in messages)
 
     # Revive the tombstoned finding: still an existing row, so counted as updated.
-    full_items = [dict(item) for item in page1["items"] + page2["items"]]
+    full_items = [dict(item) for item in page1["items"]]
     full_items[0]["paper_id"] = "PMC123456789"
     _configure_routes(audit_server, fixture_json, pages=[_page(full_items, total=4, total_pages=1)])
     revived = _sync_direct(synced_index)
@@ -728,8 +741,7 @@ def test_sync_deletes_details_for_tombstoned_findings(
         conn.close()
 
     page1 = fixture_json("findings_list_page1.json")
-    page2 = fixture_json("findings_list_page2.json")
-    kept = page1["items"] + [item for item in page2["items"] if item["id"] == 9116]
+    kept = [item for item in page1["items"] if item["id"] != 9115]
     _configure_routes(audit_server, fixture_json, pages=[_page(kept, total=3)])
     result = _sync_direct(synced_index, force=True)
     assert result["counts"]["newly_tombstoned"] == 1
@@ -755,7 +767,12 @@ def test_sync_total_pages_safety_limit(
 ) -> None:
     _set_base_url(monkeypatch, audit_server)
     item = fixture_json("findings_list_page1.json")["items"][0]
-    page = _page([item], total=1, total_pages=config.MAX_SYNC_PAGES + 1)
+    oversized_pages = config.MAX_SYNC_PAGES + 1
+    page = _page(
+        [item],
+        total=oversized_pages * 100,
+        total_pages=oversized_pages,
+    )
     _configure_routes(audit_server, fixture_json, pages=[page])
     exit_code, payload, _ = _run_sync(capsys)
     assert exit_code == 1
@@ -844,3 +861,370 @@ def test_sync_same_paper_key_preserves_non_null_fields_and_flags(
         )
     finally:
         conn.close()
+
+
+class _StaticListClient(RpcClient):
+    """Offline RpcClient stub returning fixed records with an optional fetch hook."""
+
+    def __init__(
+        self,
+        records: list[FindingRecord],
+        *,
+        on_list: Callable[[], None] | None = None,
+    ) -> None:
+        self._records = records
+        self._on_list = on_list
+
+    def get_stats_overview(self) -> StatsOverview:
+        count = len(self._records)
+        return StatsOverview(total_papers=count, confirmed_findings=count)
+
+    def list_findings(self, page: int, page_size: int = 100) -> FindingsPage:
+        if self._on_list is not None:
+            self._on_list()
+        return FindingsPage(
+            items=self._records,
+            total=len(self._records),
+            page=page,
+            page_size=page_size,
+            total_pages=1,
+        )
+
+
+def test_sync_rejects_stale_sync_when_newer_sync_applies_first(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+) -> None:
+    a_records = [parse_finding_item(item) for item in _unique_items(fixture_json, 4)]
+    b_raw = _unique_items(fixture_json, 5)
+    b_records = [parse_finding_item(b_raw[i]) for i in (0, 1, 2, 4)]
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    conn.close()
+
+    a_fetch_started = threading.Event()
+    release_a = threading.Event()
+
+    def hold_a_fetch() -> None:
+        a_fetch_started.set()
+        if not release_a.wait(timeout=15):
+            raise TimeoutError("Timed out waiting to release slow sync A")
+
+    stale_errors: list[SyncStaleError] = []
+    unexpected_errors: list[Exception] = []
+
+    def run_slow_sync_a() -> None:
+        conn_a = db.open_db(db_env)
+        if conn_a is None:
+            unexpected_errors.append(AssertionError("Could not open DB for sync A"))
+            return
+        try:
+            sync_index(
+                conn_a,
+                client=_StaticListClient(a_records, on_list=hold_a_fetch),
+                progress=lambda _: None,
+            )
+        except SyncStaleError as exc:
+            stale_errors.append(exc)
+        except Exception as exc:
+            unexpected_errors.append(exc)
+        finally:
+            conn_a.close()
+
+    thread_a = threading.Thread(target=run_slow_sync_a)
+    thread_a.start()
+    result_b: dict[str, Any] = {}
+    try:
+        assert a_fetch_started.wait(timeout=10)
+        # Sync B starts after A and completes while A is still fetching.
+        result_b = _sync_direct(db_env, client=_StaticListClient(b_records))
+        assert result_b["ok"] is True
+    finally:
+        release_a.set()
+        thread_a.join(timeout=15)
+
+    assert not thread_a.is_alive()
+    assert unexpected_errors == []
+    assert len(stale_errors) == 1
+    assert str(stale_errors[0])
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        active_ids = {
+            int(row[0])
+            for row in conn.execute(
+                "SELECT id FROM findings WHERE tombstoned_at IS NULL"
+            ).fetchall()
+        }
+        expected_ids = {record.id for record in b_records}
+        assert active_ids == expected_ids
+        assert int(conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]) == len(b_records)
+        assert int(conn.execute("SELECT COUNT(*) FROM findings_fts").fetchone()[0]) == len(
+            b_records
+        )
+        state = db.get_sync_state(conn)
+        assert state.snapshot_as_of == result_b["snapshot_as_of"]
+        assert state.last_sync_started_at == result_b["snapshot_as_of"]
+        assert state.last_sync_finished_at == result_b["finished_at"]
+        assert state.local_active_total == len(b_records)
+        assert state.local_tombstoned_total == 0
+    finally:
+        conn.close()
+
+
+def test_sync_stale_check_compares_parsed_utc_instants(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    items = _unique_items(fixture_json, 3)
+    records = [parse_finding_item(item) for item in items]
+    first = _sync_direct(db_env, client=_StaticListClient(records))
+    assert first["ok"] is True
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        # 2026-12-28T18:45:00-05:00 is 23:45Z, which is NEWER than 23:30Z even though
+        # naive string comparison ("18:45" < "23:30") would treat it as older.
+        conn.execute(
+            "UPDATE sync_state SET last_sync_started_at = ? WHERE singleton = 1",
+            ("2026-12-28T18:45:00-05:00",),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(config, "utc_now_iso", lambda: "2026-12-28T23:30:00Z")
+    with pytest.raises(SyncStaleError) as exc_info:
+        _sync_direct(db_env, force=True, client=_StaticListClient(records[:2]))
+    assert str(exc_info.value)
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        state = db.get_sync_state(conn)
+        assert state.last_sync_started_at == "2026-12-28T18:45:00-05:00"
+        assert state.local_active_total == 3
+        active_ids = {
+            int(row[0])
+            for row in conn.execute(
+                "SELECT id FROM findings WHERE tombstoned_at IS NULL"
+            ).fetchall()
+        }
+        assert active_ids == {record.id for record in records}
+    finally:
+        conn.close()
+
+    # Reverse direction: 2026-12-29T01:00:00+02:00 is 23:00Z, older than 23:30Z,
+    # even though its date string ("2026-12-29") sorts after "2026-12-28".
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE sync_state SET last_sync_started_at = ? WHERE singleton = 1",
+            ("2026-12-29T01:00:00+02:00",),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    applied = _sync_direct(db_env, force=True, client=_StaticListClient(records[:2]))
+    assert applied["ok"] is True
+    assert applied["snapshot_as_of"] == "2026-12-28T23:30:00Z"
+
+    # Identical instants are not "existing newer" and must also be accepted.
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE sync_state SET last_sync_started_at = ? WHERE singleton = 1",
+            ("2026-12-29T08:30:00+09:00",),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    same_instant = _sync_direct(db_env, force=True, client=_StaticListClient(records[:2]))
+    assert same_instant["ok"] is True
+
+
+def test_sync_recovers_missing_sync_state_row(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_base_url(monkeypatch, audit_server)
+    items = _unique_items(fixture_json, 3)
+    _configure_routes(audit_server, fixture_json, pages=[_page(items, total=3)])
+
+    # Keep this connection open: reopening via db.open_db would re-run schema DDL
+    # (INSERT OR IGNORE INTO sync_state) and mask the missing singleton row.
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        client = RpcClient(conn)
+        conn.execute("DELETE FROM sync_state WHERE singleton = 1")
+        assert conn.execute("SELECT COUNT(*) FROM sync_state").fetchone()[0] == 0
+
+        result = sync_index(conn, client=client, progress=lambda _: None)
+        assert result["ok"] is True
+
+        assert (
+            conn.execute("SELECT COUNT(*) FROM sync_state WHERE singleton = 1").fetchone()[0] == 1
+        )
+        state = db.get_sync_state(conn)
+        assert state.coverage == "public_list_snapshot_as_of"
+        assert state.snapshot_as_of == result["snapshot_as_of"]
+        assert state.last_sync_started_at == result["snapshot_as_of"]
+        assert state.last_sync_finished_at == result["finished_at"]
+        assert state.local_active_total == 3
+        assert db.is_index_ready(state) is True
+    finally:
+        conn.close()
+
+    raw_conn = sqlite3.connect(str(db_env))
+    try:
+        row = raw_conn.execute(
+            "SELECT coverage, local_active_total FROM sync_state WHERE singleton = 1"
+        ).fetchone()
+        assert row == ("public_list_snapshot_as_of", 3)
+    finally:
+        raw_conn.close()
+
+
+def test_sync_clears_paper_metadata_removed_upstream(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+) -> None:
+    base = fixture_json("findings_list_page1.json")["items"][0]
+    rich = dict(
+        base,
+        id=9601,
+        paper_id="PMC7654321",
+        paper_doi="10.1038/s41586-020-00001",
+        paper_title="Original Paper Title",
+        journal_canonical="Original Journal",
+        field_canonical="biology",
+        year=1999,
+        citations=100,
+        pubpeer_url="https://pubpeer.com/publications/OLD",
+        has_correction=True,
+        has_expression_of_concern=True,
+        is_retracted=True,
+    )
+    _sync_direct(db_env, client=_StaticListClient([parse_finding_item(rich)]))
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        seeded = conn.execute(
+            "SELECT doi_normalized, year, citations, pubpeer_url, has_correction, "
+            "has_expression_of_concern, is_retracted FROM papers WHERE paper_key = ?",
+            ("PMC7654321",),
+        ).fetchone()
+        assert seeded == (
+            "10.1038/s41586-020-00001",
+            1999,
+            100,
+            "https://pubpeer.com/publications/OLD",
+            1,
+            1,
+            1,
+        )
+    finally:
+        conn.close()
+
+    cleared = dict(
+        rich,
+        paper_doi=None,
+        year=None,
+        citations=None,
+        pubpeer_url=None,
+        has_correction=False,
+        has_expression_of_concern=False,
+        is_retracted=False,
+        paper_title="Updated Paper Title",
+        journal_canonical="",
+        journal="",
+        field_canonical="",
+        field="",
+    )
+    second = dict(cleared, id=9602, title="Second finding on cleared paper")
+    _sync_direct(
+        db_env,
+        client=_StaticListClient([parse_finding_item(cleared), parse_finding_item(second)]),
+    )
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        row = conn.execute(
+            "SELECT pmcid, doi_normalized, title, journal, field, year, citations, "
+            "has_correction, has_expression_of_concern, is_retracted, pubpeer_url "
+            "FROM papers WHERE paper_key = ?",
+            ("PMC7654321",),
+        ).fetchone()
+        assert row is not None
+        assert tuple(row) == (
+            "PMC7654321",
+            None,
+            "Updated Paper Title",
+            "",
+            "",
+            None,
+            None,
+            0,
+            0,
+            0,
+            None,
+        )
+        finding_dois = {
+            row[0] for row in conn.execute("SELECT doi_normalized FROM findings").fetchall()
+        }
+        assert finding_dois == {None}
+    finally:
+        conn.close()
+
+    # Zero is a non-null numeric value and must not be dropped by truthiness checks.
+    zero_citations = dict(cleared, citations=0)
+    _sync_direct(db_env, force=True, client=_StaticListClient([parse_finding_item(zero_citations)]))
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        assert conn.execute(
+            "SELECT citations FROM papers WHERE paper_key = ?", ("PMC7654321",)
+        ).fetchone() == (0,)
+    finally:
+        conn.close()
+
+
+def test_sync_rejects_corrupted_last_sync_timestamp_as_invalid_index(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _set_base_url(monkeypatch, audit_server)
+    _configure_routes(audit_server, fixture_json)
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE sync_state SET last_sync_started_at = 'not-a-timestamp' WHERE singleton = 1"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(db.IndexSchemaError):
+        _sync_direct(db_env)
+
+    exit_code, payload, _ = _run_sync(capsys)
+    assert exit_code == 1
+    assert payload["error"] == "invalid_index"
