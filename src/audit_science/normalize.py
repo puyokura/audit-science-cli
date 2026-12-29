@@ -21,7 +21,7 @@ PMCID_RE = re.compile(r"^PMC\d+$")
 
 DOI_EXTRACT_RE = re.compile(
     r"(?i)(?:https?://(?:www\.|dx\.)?doi\.org/|doi:\s*)?"
-    r"10\.\d{4,9}(?:/|%2F)[^\s\"'{}[\]?#`*,，、。；：（）「」『』]+"
+    r"10\.\d{4,9}(?:/|%2F)(?:(?!</)[^\s\"'{}[\]?#`*,，、。；：（）「」『』])+"
 )
 PMCID_EXTRACT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
@@ -30,7 +30,7 @@ PMCID_EXTRACT_RE = re.compile(
     r"PMC\d+(?![A-Za-z0-9])/?"
 )
 
-_TRAILING_PUNCTUATION = ".,;:)]}>:'\"*。、，；：）」』"
+_TRAILING_PUNCTUATION = ".,;:)]}>:'\"*!。、，；：）」』"
 _PAIRED_OPENERS = {")": "(", "]": "[", "}": "{", "）": "（", "」": "「", "』": "『"}
 
 
@@ -79,8 +79,14 @@ def normalize_doi(value: str) -> str | None:
     """Normalize a DOI string, returning None when it is not a valid DOI."""
     candidate = value.strip().lstrip("\ufeff").strip()
     candidate = unquote(candidate)
-    candidate = DOI_PREFIX_RE.sub("", candidate, count=1)
+    while True:
+        stripped = DOI_PREFIX_RE.sub("", candidate, count=1)
+        if stripped == candidate:
+            break
+        candidate = stripped
     candidate = candidate.split("#", 1)[0].split("?", 1)[0]
+    candidate = _strip_trailing_punctuation(candidate)
+    candidate = candidate.rstrip("/")
     candidate = _strip_trailing_punctuation(candidate)
     candidate = candidate.lower()
     if any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in candidate):
@@ -118,18 +124,18 @@ def _decode_input_bytes(data: bytes, source_name: str) -> str:
 def read_input_text(path: str) -> tuple[str, str]:
     """Read a UTF-8/UTF-16 text input, rejecting oversized and binary content."""
     if path == "-":
-        data = sys.stdin.buffer.read(config.MAX_INPUT_FILE_BYTES + 1)
+        try:
+            data = sys.stdin.buffer.read(config.MAX_INPUT_FILE_BYTES + 1)
+        except OSError as exc:
+            raise InvalidInputError(f"Cannot read stdin: {exc}") from exc
         source_name = "<stdin>"
     else:
         input_path = Path(path)
         try:
             if not input_path.exists() or not input_path.is_file():
                 raise InvalidInputError(f"Input file not found: {path}")
-            if input_path.stat().st_size > config.MAX_INPUT_FILE_BYTES:
-                raise InputTooLargeError(
-                    f"Input file exceeds {config.MAX_INPUT_FILE_BYTES} bytes: {path}"
-                )
-            data = input_path.read_bytes()
+            with input_path.open("rb") as handle:
+                data = handle.read(config.MAX_INPUT_FILE_BYTES + 1)
         except OSError as exc:
             raise InvalidInputError(f"Cannot read input file {path}: {exc}") from exc
         source_name = path
@@ -151,7 +157,7 @@ def extract_identifiers(text: str, source_name: str) -> list[IdentifierInput]:
             (match.start(), "doi", match.group(0)) for match in doi_matches
         ]
         for match in PMCID_EXTRACT_RE.finditer(line):
-            if any(start >= match.start() < end for start, end in doi_spans):
+            if any(start <= match.start() and match.end() <= end for start, end in doi_spans):
                 continue
             matches.append((match.start(), "pmcid", match.group(0)))
         matches.sort(key=lambda item: item[0])

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from audit_science import cli, config
+from audit_science import cli, config, db
 from audit_science.normalize import (
+    InputTooLargeError,
     InvalidInputError,
     extract_identifiers,
     normalize_doi,
@@ -168,7 +170,16 @@ def test_input_file_errors_exit_code_2(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(tmp_path / "index.db"))
+    db_path = tmp_path / "index.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute(
+        "UPDATE sync_state SET coverage = 'public_list_snapshot_as_of', snapshot_as_of = ? "
+        "WHERE singleton = 1",
+        (config.utc_now_iso(),),
+    )
+    conn.close()
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
 
     missing = tmp_path / "missing.md"
     assert cli.main(["check", "--file", str(missing)]) == 2
@@ -199,12 +210,51 @@ def test_read_input_text_converts_oserror_to_invalid_input(
     target = tmp_path / "input.txt"
     target.write_text("10.1000/abc\n", encoding="utf-8")
 
-    def raise_oserror(self: Path) -> bytes:
+    def raise_oserror(self: Path, *args: Any, **kwargs: Any) -> Any:
         raise error
 
-    monkeypatch.setattr(Path, "read_bytes", raise_oserror)
+    monkeypatch.setattr(Path, "open", raise_oserror)
     with pytest.raises(InvalidInputError):
         read_input_text(str(target))
+
+
+def test_read_input_text_bounds_read_and_converts_stdin_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "input.txt"
+    target.write_text("10.1000/abc\n", encoding="utf-8")
+    requested: list[int] = []
+
+    class FakeFile:
+        def __enter__(self) -> FakeFile:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, size: int = -1) -> bytes:
+            requested.append(size)
+            return b"x" * (config.MAX_INPUT_FILE_BYTES + 1)
+
+    def fake_open(self: Path, *args: Any, **kwargs: Any) -> FakeFile:
+        return FakeFile()
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    with pytest.raises(InputTooLargeError):
+        read_input_text(str(target))
+    assert requested == [config.MAX_INPUT_FILE_BYTES + 1]
+
+    class BrokenStdin:
+        def __init__(self) -> None:
+            self.buffer = self
+
+        def read(self, size: int = -1) -> bytes:
+            raise OSError("pipe broken")
+
+    monkeypatch.setattr(sys, "stdin", BrokenStdin())
+    with pytest.raises(InvalidInputError):
+        read_input_text("-")
 
 
 def test_fixture_json_loads(fixture_json: Callable[[str], Any]) -> None:
@@ -274,3 +324,46 @@ def test_read_utf16_and_utf8_bom_files(tmp_path: Path) -> None:
     text_bom, _ = read_input_text(str(utf8_bom_path))
     bom_items = extract_identifiers(text_bom, str(utf8_bom_path))
     assert bom_items[0].normalized == "10.1038/s41586-020-00001"
+
+
+def test_extract_pmcid_before_doi_and_overlap() -> None:
+    text = "\n".join(
+        [
+            "PMC1234567 10.1038/s41586-020-00001",
+            "See PMC1234567 (doi:10.1038/s41586-020-00001)",
+            "10.1000/PMC1234567",
+        ]
+    )
+    items = extract_identifiers(text, "refs.md")
+    by_key = {(item.identifier_type, item.normalized): item for item in items}
+    pmcid = by_key[("pmcid", "PMC1234567")]
+    assert [location["line"] for location in pmcid.locations] == [1, 2]
+    doi = by_key[("doi", "10.1038/s41586-020-00001")]
+    assert [location["line"] for location in doi.locations] == [1, 2]
+    inside_doi = by_key[("doi", "10.1000/pmc1234567")]
+    assert [location["line"] for location in inside_doi.locations] == [3]
+
+
+def test_extract_html_tags_and_trailing_bang() -> None:
+    text = "\n".join(
+        [
+            "<doi>10.1038/s41586-020-00001</doi>",
+            "<p>See 10.1038/s41586-020-00001</p>",
+            '<a href="https://doi.org/10.1038/s41586-020-00001">10.1038/s41586-020-00001</a>',
+            "Check 10.1038/s41586-020-00001!",
+        ]
+    )
+    items = extract_identifiers(text, "refs.html")
+    assert len(items) == 1
+    assert items[0].identifier_type == "doi"
+    assert items[0].normalized == "10.1038/s41586-020-00001"
+    assert [location["line"] for location in items[0].locations] == [1, 2, 3, 3, 4]
+    assert all("</" not in location["raw"] for location in items[0].locations)
+
+
+def test_normalize_doi_trailing_slash_and_double_prefix() -> None:
+    assert normalize_doi("https://doi.org/10.1038/s41586-020-00001/") == "10.1038/s41586-020-00001"
+    assert (
+        normalize_doi("doi:https://doi.org/10.1038/s41586-020-00001") == "10.1038/s41586-020-00001"
+    )
+    assert normalize_doi("doi:doi:10.1038/s41586-020-00001") == "10.1038/s41586-020-00001"
