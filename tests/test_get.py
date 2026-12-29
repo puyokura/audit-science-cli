@@ -582,15 +582,17 @@ def test_get_bounds_unknown_arrays_and_depth(
 ) -> None:
     monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", str(audit_server.base_url))
     data = fixture_json("finding_get_9113.json")
-    data["extra_big_array"] = list(range(50_000))
-    deep: list[Any] = []
-    cursor = deep
-    for _ in range(1500):
-        nested: list[Any] = []
-        cursor.append(nested)
-        cursor = nested
-    data["extra_deep"] = deep
-    audit_server.add_route("/rpc/findings.get", data)
+    base_body = json.dumps(data, ensure_ascii=False)
+    deep_json = "[" * 1500 + "]" * 1500
+    body = (
+        base_body[:-1]
+        + ',"extra_big_array":'
+        + json.dumps(list(range(50_000)))
+        + ',"extra_deep":'
+        + deep_json
+        + "}"
+    )
+    audit_server.add_route("/rpc/findings.get", body)
     exit_code, payload, _ = _run_get(capsys, "9113", "--max-chars", "50")
     assert exit_code == 0
     assert payload["truncated"] is True

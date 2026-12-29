@@ -152,12 +152,24 @@ def _loads_strict(text: str) -> Any:
     return parsed
 
 
+def _dumps_json(value: Any, **kwargs: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, **kwargs)
+    except RecursionError:
+        old_limit = sys.getrecursionlimit()
+        try:
+            sys.setrecursionlimit(max(old_limit, 10_000))
+            return json.dumps(value, ensure_ascii=False, **kwargs)
+        finally:
+            sys.setrecursionlimit(old_limit)
+
+
 def _evidence_to_text(value: Any) -> str | None:
     if value is None:
         return None
     if isinstance(value, str):
         return value
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return _dumps_json(value, sort_keys=True)
 
 
 def _extract_detail_fields(
@@ -174,7 +186,7 @@ def _extract_detail_fields(
     sha_text = sha_value if isinstance(sha_value, str) else None
     reviews_value = data.get("reviews")
     reviews: list[Any] = reviews_value if isinstance(reviews_value, list) else []
-    raw_json = json.dumps(data, ensure_ascii=False)
+    raw_json = _dumps_json(data)
     return evidence_text, script_text, output_text, sha_text, reviews, raw_json
 
 
@@ -276,7 +288,7 @@ def _build_payload(
             truncated_fields.append("evidence_json")
 
     def _serialized_size() -> int:
-        return len(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+        return len(_dumps_json(payload, allow_nan=False))
 
     if _serialized_size() > MAX_DETAIL_SERIALIZED_CHARS:
         for key in reversed(unknown_keys):
@@ -464,7 +476,7 @@ def get_finding_detail(
             script_text,
             output_text,
             sha_text,
-            json.dumps(reviews, ensure_ascii=False),
+            _dumps_json(reviews),
             raw_json,
             fetched_at,
         ),
