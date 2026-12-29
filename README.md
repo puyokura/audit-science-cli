@@ -7,15 +7,17 @@ audit.science の公開監査レコードをローカル SQLite へ同期し、�
 `uvx` で実行する場合:
 
 ```bash
-uvx --from git+https://github.com/puyokura/audit-science-cli audit-science status
+uvx --from git+https://github.com/puyokura/audit-science-cli@v0.4.1 audit-science status
 ```
 
 `pipx` でインストールする場合:
 
 ```bash
-pipx install git+https://github.com/puyokura/audit-science-cli
+pipx install git+https://github.com/puyokura/audit-science-cli@v0.4.1
 audit-science status
 ```
+
+GitHub Release `v0.4.1` にはビルド済みの wheel と sdist も添付しています。タグを指定した上記の手順は同じ版を再現します。
 
 ソースツリーから開発用にインストールする場合:
 
@@ -169,7 +171,7 @@ DB 検証では必須テーブル・カラム・index に加え、余分な trig
 
 ## AI エージェントでの利用
 
-`SKILL.md` を利用中の AI エージェントの skills ディレクトリへ配置します。例として `~/.dsh/skills/audit-science/SKILL.md` に置きます。sdist には `SKILL.md` が同梱されます。`uvx` / `pipx` で wheel を導入した場合は、GitHub の raw URL `https://raw.githubusercontent.com/puyokura/audit-science-cli/main/SKILL.md` から取得して配置してください。スキルは、執筆・調査の最後に `check --file` を 1 回実行し、未同期や `stale_index` のときに AI が勝手に `sync-index` を実行せず、利用者へ同期の負荷（現在は約 45 リクエスト前後、所要時間はページ数と応答速度に依存）を説明して確認を行うことを定めます。
+`SKILL.md` を利用中の AI エージェントの skills ディレクトリへ配置します。例として `~/.dsh/skills/audit-science/SKILL.md` に置きます。sdist には `SKILL.md` が同梱されます。`uvx` / `pipx` で wheel を導入した場合は、GitHub の raw URL `https://raw.githubusercontent.com/puyokura/audit-science-cli/v0.4.1/SKILL.md` から取得して配置してください。スキルは、執筆・調査の最後に `check --file` を 1 回実行し、未同期や `stale_index` のときに AI が勝手に `sync-index` を実行せず、利用者へ同期の負荷（現在は約 45 リクエスト前後、所要時間はページ数と応答速度に依存）を説明して確認を行うことを定めます。
 
 ## 免責・運用方針
 
