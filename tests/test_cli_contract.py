@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from audit_science import __version__, cli, config
+from audit_science import __version__, cli, config, db
 
 
 def _assert_single_json_line(text: str) -> dict[str, Any]:
@@ -237,6 +237,68 @@ def test_version_flag_outputs_json(capsys: pytest.CaptureFixture[str]) -> None:
     payload = _assert_single_json_line(captured.out)
     assert payload == {"ok": True, "version": __version__}
     assert captured.err == ""
+
+
+def test_version_with_subcommand_is_usage_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["--version", "status"]) == 2
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["error"] == "invalid_arguments"
+    assert captured.err == ""
+
+
+def test_check_unsynced_does_not_read_input_file(
+    db_env: Path,
+    tmp_path: Path,
+    audit_server: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", audit_server.base_url)
+    missing = tmp_path / "missing.md"
+    assert cli.main(["check", "--file", str(missing)]) == 2
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["error"] == "index_not_ready"
+    assert captured.err == ""
+    assert audit_server.requests == []
+    assert not db_env.exists()
+
+
+def test_invalid_or_future_snapshot_returns_invalid_index(
+    synced_index: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    conn = db.open_db(synced_index)
+    assert conn is not None
+    try:
+        conn.execute("UPDATE sync_state SET snapshot_as_of = 'not-a-timestamp' WHERE singleton = 1")
+    finally:
+        conn.close()
+    assert cli.main(["status"]) == 1
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["error"] == "invalid_index"
+
+    conn = db.open_db(synced_index)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE sync_state SET snapshot_as_of = '2099-01-01T00:00:00.000000Z' "
+            "WHERE singleton = 1"
+        )
+    finally:
+        conn.close()
+    assert cli.main(["status"]) == 1
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["error"] == "invalid_index"
+    assert cli.main(["check", "--doi", "10.1038/s41586-020-00001"]) == 1
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["error"] == "invalid_index"
 
 
 def test_keyboard_interrupt_returns_single_json(

@@ -100,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument(
         "--force",
         action="store_true",
-        help="Apply the snapshot even if the active count dropped by 20 percent or more",
+        help="Apply the snapshot even if the active count dropped by more than 20 percent",
     )
 
     check_parser = subparsers.add_parser(
@@ -191,11 +191,16 @@ def _collect_check_inputs(args: argparse.Namespace) -> list[IdentifierInput]:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
-    inputs = _collect_check_inputs(args)
+    if not args.doi and not args.pmcid and not args.file:
+        raise CliUsageError("No identifiers or files were provided.")
     conn = db.open_db(create=False)
     if conn is None:
         raise IndexNotReadyError("Local index has not been synced yet.")
     try:
+        state = db.get_sync_state(conn)
+        if not db.is_index_ready(state):
+            raise IndexNotReadyError("Local index has not been synced yet.")
+        inputs = _collect_check_inputs(args)
         payload = check_identifiers(conn, inputs, verbose=bool(args.verbose))
     finally:
         conn.close()
@@ -445,6 +450,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         if args.version:
+            if args.command is not None:
+                raise CliUsageError("--version cannot be combined with a subcommand.")
             _emit({"ok": True, "version": __version__})
             return 0
         if args.command is None:
