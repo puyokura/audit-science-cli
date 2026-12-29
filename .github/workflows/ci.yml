@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -30,5 +34,166 @@ jobs:
         run: ruff format --check .
       - name: Type check
         run: mypy --strict src tests
-      - name: Test
-        run: pytest -m "not live"
+      - name: Test with branch coverage
+        run: >
+          pytest -m "not live"
+          --cov=audit_science
+          --cov-branch
+          --cov-report=term-missing
+          --cov-fail-under=85
+
+  built-artifact-smoke:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build
+          python -m build
+      - name: Verify sdist contents and smoke-test installed wheel CLI
+        shell: python
+        run: |
+          import http.server
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          import threading
+          import urllib.parse
+          import venv
+
+          dist = pathlib.Path("dist")
+          sdists = list(dist.glob("*.tar.gz"))
+          wheels = list(dist.glob("*.whl"))
+          assert len(sdists) == 1, f"expected 1 sdist, got {sdists}"
+          assert len(wheels) == 1, f"expected 1 wheel, got {wheels}"
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+          for required in ("SKILL.md", "README.md", "LICENSE", "SPEC.md"):
+              assert any(n.endswith("/" + required) for n in names), f"missing {required} in sdist"
+
+          fixtures = pathlib.Path("tests/fixtures").resolve()
+          stats = json.loads((fixtures / "stats_overview.json").read_text(encoding="utf-8"))
+          page1 = json.loads((fixtures / "findings_list_page1.json").read_text(encoding="utf-8"))
+          page2 = json.loads((fixtures / "findings_list_page2.json").read_text(encoding="utf-8"))
+          detail = json.loads((fixtures / "finding_get_9113.json").read_text(encoding="utf-8"))
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, format: str, *args: object) -> None:
+                  return
+
+              def do_GET(self) -> None:
+                  parsed = urllib.parse.urlparse(self.path)
+                  qs = urllib.parse.parse_qs(parsed.query)
+                  if parsed.path == "/rpc/stats.overview":
+                      payload = stats
+                  elif parsed.path == "/rpc/findings.list":
+                      payload = page1 if qs.get("page", ["1"])[0] == "1" else page2
+                  elif parsed.path == "/rpc/findings.get":
+                      payload = detail
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+                      return
+                  raw = json.dumps(payload).encode("utf-8")
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(raw)))
+                  self.end_headers()
+                  self.wfile.write(raw)
+
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+          thread = threading.Thread(target=server.serve_forever, daemon=True)
+          thread.start()
+
+          try:
+              with tempfile.TemporaryDirectory() as tmp:
+                  tmp_path = pathlib.Path(tmp)
+                  venv_dir = tmp_path / "venv"
+                  venv.create(venv_dir, with_pip=True)
+                  scripts_dir = venv_dir / ("Scripts" if sys.platform == "win32" else "bin")
+                  py = scripts_dir / ("python.exe" if sys.platform == "win32" else "python")
+                  cli_bin = scripts_dir / (
+                      "audit-science.exe" if sys.platform == "win32" else "audit-science"
+                  )
+                  subprocess.run(
+                      [str(py), "-m", "pip", "install", "--no-deps", str(wheels[0])],
+                      check=True,
+                  )
+                  assert cli_bin.exists(), f"CLI binary not found: {cli_bin}"
+
+                  env = os.environ.copy()
+                  env["AUDIT_SCIENCE_DB_PATH"] = str(tmp_path / "index.db")
+                  env["AUDIT_SCIENCE_BASE_URL"] = f"http://127.0.0.1:{server.server_address[1]}"
+
+                  def run_json(*args: str, expected_rc: int = 0) -> dict[str, object]:
+                      res = subprocess.run(
+                          [str(cli_bin), *args],
+                          cwd=str(tmp_path),
+                          env=env,
+                          capture_output=True,
+                          text=True,
+                          encoding="utf-8",
+                          check=False,
+                      )
+                      assert res.returncode == expected_rc, (
+                          f"{args} rc={res.returncode} stdout={res.stdout} stderr={res.stderr}"
+                      )
+                      parsed = json.loads(res.stdout)
+                      assert isinstance(parsed, dict)
+                      return parsed
+
+                  ver = run_json("--version")
+                  assert ver["ok"] is True
+
+                  st0 = run_json("status")
+                  assert st0["coverage"] == "not_synced"
+
+                  unready = run_json("check", "--doi", "10.1038/s41586-020-00001", expected_rc=2)
+                  assert unready["error"] == "index_not_ready"
+
+                  synced = run_json("sync-index")
+                  assert synced["ok"] is True
+                  assert synced["counts"]["local_active_total"] == 4
+
+                  chk = run_json("check", "--file", str(fixtures / "sample_draft.md"))
+                  assert chk["ok"] is True
+                  assert chk["untrusted_external_data"] is True
+
+                  srch = run_json("search", "Example", "--limit", "5")
+                  assert srch["ok"] is True
+                  assert srch["untrusted_external_data"] is True
+
+                  got = run_json("get", "9113", "--max-chars", "50")
+                  assert got["ok"] is True
+                  assert got["truncated"] is True
+
+                  # Breaker check: closed stdout pipe must not emit traceback on POSIX.
+                  if sys.platform != "win32":
+                      proc = subprocess.Popen(
+                          [str(cli_bin), "status"],
+                          cwd=str(tmp_path),
+                          env=env,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE,
+                          text=True,
+                      )
+                      assert proc.stdout is not None
+                      proc.stdout.close()
+                      _, stderr_pipe = proc.communicate(timeout=10)
+                      assert "Traceback" not in stderr_pipe
+          finally:
+              server.shutdown()
+              server.server_close()
