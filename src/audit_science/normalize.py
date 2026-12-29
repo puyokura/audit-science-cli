@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -11,23 +13,24 @@ from . import config
 from .models import IdentifierInput, Location
 
 DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:www\.|dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
-DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$")
+DOI_RE = re.compile(r"^10\.[0-9]{4,9}/\S+$")
 PMCID_URL_PREFIX_RE = re.compile(
     r"^(?:https?://(?:www\.)?ncbi\.nlm\.nih\.gov/pmc/articles/"
     r"|https?://pmc\.ncbi\.nlm\.nih\.gov/articles/)",
     re.IGNORECASE,
 )
-PMCID_RE = re.compile(r"^PMC\d+$")
+PMCID_RE = re.compile(r"^PMC([0-9]+)$")
 
 DOI_EXTRACT_RE = re.compile(
     r"(?i)(?:https?://(?:www\.|dx\.)?doi\.org/|doi:\s*)?"
-    r"10\.\d{4,9}(?:/|%2F)(?:(?!</)[^\s\"'{}[\]?#`*,，、。；：（）「」『』])+"
+    r"10\.[0-9]{4,9}(?:/|%2F)"
+    r"(?:(?!</)(?!;PMC[0-9])[^\s\"'{}[\]?#`*,，。；：（）「」『』])+"
 )
 PMCID_EXTRACT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
     r"(?:https?://(?:www\.)?ncbi\.nlm\.nih\.gov/pmc/articles/"
     r"|https?://pmc\.ncbi\.nlm\.nih\.gov/articles/)?"
-    r"PMC\d+(?![A-Za-z0-9])/?"
+    r"PMC[0-9]+(?![A-Za-z0-9])/?"
 )
 
 _TRAILING_PUNCTUATION = ".,;:)]}>:'\"*!。、，；：）」』"
@@ -89,7 +92,7 @@ def normalize_doi(value: str) -> str | None:
     candidate = candidate.rstrip("/")
     candidate = _strip_trailing_punctuation(candidate)
     candidate = candidate.lower()
-    if any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in candidate):
+    if any(unicodedata.category(char) in ("Cc", "Cf") for char in candidate):
         return None
     if not _parentheses_balanced(candidate):
         return None
@@ -105,20 +108,37 @@ def normalize_pmcid(value: str) -> str | None:
     candidate = candidate.split("#", 1)[0].split("?", 1)[0]
     candidate = candidate.rstrip("/")
     candidate = candidate.upper()
-    if PMCID_RE.fullmatch(candidate) is None:
+    match = PMCID_RE.fullmatch(candidate)
+    if match is None:
         return None
-    return candidate
+    digits = match.group(1).lstrip("0")
+    if not digits:
+        return None
+    return f"PMC{digits}"
 
 
 def _decode_input_bytes(data: bytes, source_name: str) -> str:
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        text = data.decode("utf-16", errors="replace")
+        try:
+            text = data.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise InvalidInputError(f"Input is not valid UTF-16 text: {source_name}") from exc
         if "\x00" in text:
             raise InvalidInputError(f"Binary input is not supported: {source_name}")
         return text
     if b"\x00" in data:
         raise InvalidInputError(f"Binary input is not supported: {source_name}")
-    return data.decode("utf-8-sig", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        if data.startswith(b"\xef\xbb\xbf"):
+            raise InvalidInputError(f"Input is not valid UTF-8 text: {source_name}") from None
+        try:
+            return data.decode("shift_jis")
+        except UnicodeDecodeError as sjis_exc:
+            raise InvalidInputError(
+                f"Input is not valid UTF-8 or Shift_JIS text: {source_name}"
+            ) from sjis_exc
 
 
 def read_input_text(path: str) -> tuple[str, str]:
@@ -153,12 +173,16 @@ def extract_identifiers(text: str, source_name: str) -> list[IdentifierInput]:
     for line_number, line in enumerate(text.splitlines(), start=1):
         doi_matches = list(DOI_EXTRACT_RE.finditer(line))
         doi_spans = [(match.start(), match.end()) for match in doi_matches]
+        doi_starts = [span[0] for span in doi_spans]
         matches: list[tuple[int, str, str]] = [
             (match.start(), "doi", match.group(0)) for match in doi_matches
         ]
         for match in PMCID_EXTRACT_RE.finditer(line):
-            if any(start <= match.start() and match.end() <= end for start, end in doi_spans):
-                continue
+            index = bisect.bisect_right(doi_starts, match.start()) - 1
+            if index >= 0:
+                start, end = doi_spans[index]
+                if start <= match.start() and match.end() <= end:
+                    continue
             matches.append((match.start(), "pmcid", match.group(0)))
         matches.sort(key=lambda item: item[0])
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -200,6 +201,12 @@ def test_input_file_errors_exit_code_2(
     assert oversized_payload["error"] == "input_too_large"
     assert oversized_payload["ok"] is False
 
+    invalid_utf8 = tmp_path / "invalid_utf8.txt"
+    invalid_utf8.write_bytes(b"\xff\xfe\xfd 10.1038/x")
+    assert cli.main(["check", "--file", str(invalid_utf8)]) == 2
+    invalid_payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert invalid_payload["error"] == "invalid_input"
+
 
 @pytest.mark.parametrize("error", [PermissionError("denied"), IsADirectoryError("is a directory")])
 def test_read_input_text_converts_oserror_to_invalid_input(
@@ -367,3 +374,70 @@ def test_normalize_doi_trailing_slash_and_double_prefix() -> None:
         normalize_doi("doi:https://doi.org/10.1038/s41586-020-00001") == "10.1038/s41586-020-00001"
     )
     assert normalize_doi("doi:doi:10.1038/s41586-020-00001") == "10.1038/s41586-020-00001"
+
+
+def test_normalize_pmcid_strips_leading_zeroes_and_rejects_zero() -> None:
+    assert normalize_pmcid("PMC04331745") == "PMC4331745"
+    assert normalize_pmcid("PMC000123") == "PMC123"
+    assert normalize_pmcid("PMC0") is None
+    assert normalize_pmcid("PMC0000") is None
+    items = extract_identifiers("PMC04331745 PMC4331745 PMC000123", "refs.txt")
+    by_key = {(item.identifier_type, item.normalized): item for item in items}
+    assert ("pmcid", "PMC4331745") in by_key
+    assert ("pmcid", "PMC123") in by_key
+    assert len(by_key[("pmcid", "PMC4331745")].locations) == 2
+
+
+def test_extract_semicolon_separated_doi_and_pmcid() -> None:
+    items = extract_identifiers(
+        "10.1038/x;PMC123\n10.1038/x; PMC123\n"
+        "10.1002/(SICI)1097-0142(1999)85:1<1::AID-CNCR1>3.0.CO;2-X",
+        "refs.txt",
+    )
+    by_key = {(item.identifier_type, item.normalized): item for item in items}
+    assert ("doi", "10.1038/x") in by_key
+    assert ("pmcid", "PMC123") in by_key
+    assert len(by_key[("pmcid", "PMC123")].locations) == 2
+    assert ("doi", "10.1002/(sici)1097-0142(1999)85:1<1::aid-cncr1>3.0.co;2-x") in by_key
+
+
+def test_normalize_rejects_non_ascii_digits_and_format_characters() -> None:
+    assert normalize_doi("10.１２３４/foo") is None
+    assert normalize_doi("10.١٢٣٤/foo") is None
+    assert normalize_doi("10.1000/foo\u200bbar") is None
+    assert normalize_doi("10.1000/foo\ufeff") is None
+    assert normalize_pmcid("PMC１２３４５") is None
+    assert normalize_pmcid("PMC١٢٣٤٥") is None
+    items = extract_identifiers(
+        "10.１２３４/foo 10.١٢٣٤/foo 10.1000/foo\u200bbar PMC１２３４５ PMC١٢٣٤٥",
+        "refs.txt",
+    )
+    assert items == []
+
+
+def test_extract_identifiers_large_single_line_is_fast() -> None:
+    dois = " ".join(f"10.1000/d{i}" for i in range(5000))
+    pmcids = " ".join(f"PMC{i + 1}" for i in range(5000))
+    line = dois + " " + pmcids
+    start = time.perf_counter()
+    items = extract_identifiers(line, "large.txt")
+    elapsed = time.perf_counter() - start
+    assert len(items) == 10_000
+    assert elapsed < 0.5
+
+
+def test_read_shift_jis_and_invalid_utf8(tmp_path: Path) -> None:
+    shift_jis_path = tmp_path / "refs_sjis.txt"
+    shift_jis_path.write_bytes("文献 10.1038/s41586-020-00001\n".encode("shift_jis"))
+    text, _ = read_input_text(str(shift_jis_path))
+    items = extract_identifiers(text, str(shift_jis_path))
+    assert [item.normalized for item in items] == ["10.1038/s41586-020-00001"]
+
+    invalid_path = tmp_path / "invalid.txt"
+    invalid_path.write_bytes(b"\xff\xfe\xfd 10.1038/x")
+    with pytest.raises(InvalidInputError):
+        read_input_text(str(invalid_path))
+    invalid_plain_path = tmp_path / "invalid_plain.txt"
+    invalid_plain_path.write_bytes(b"\x80 10.1038/x")
+    with pytest.raises(InvalidInputError):
+        read_input_text(str(invalid_plain_path))
