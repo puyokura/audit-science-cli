@@ -125,8 +125,10 @@ def test_multi_process_rate_limit_and_circuit_breaker(
         assert "database is locked" not in stderr.lower()
         times.append(float(stdout.strip()))
     times.sort()
-    assert times[1] - times[0] >= 0.8
-    assert times[2] - times[1] >= 0.8
+    # Windows runners can delay the timestamp print after reserve_slot returns.
+    min_gap = 0.5 if sys.platform == "win32" else 0.8
+    assert times[1] - times[0] >= min_gap
+    assert times[2] - times[1] >= min_gap
 
     audit_server.add_route(
         "/rpc/findings.get",
