@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import sys
@@ -515,3 +516,91 @@ def test_win32_create_lock_times_out_on_persistent_contention(
     with pytest.raises(TimeoutError):
         with db._create_lock(tmp_path / "index.db"):
             pytest.fail("lock body must not run on timeout")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX permissions",
+)
+def test_readonly_directory_with_uncheckpointed_wal_raises_index_access_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_db = source_dir / "index.db"
+    conn = db.open_db(source_db)
+    assert conn is not None
+    conn.execute("UPDATE sync_state SET local_active_total = 1 WHERE singleton = 1")
+    conn.close()
+
+    reader = sqlite3.connect(str(source_db))
+    reader.execute("BEGIN")
+    reader.execute("SELECT local_active_total FROM sync_state").fetchone()
+    writer = sqlite3.connect(str(source_db))
+    writer.execute("PRAGMA wal_autocheckpoint = 0")
+    writer.execute("UPDATE sync_state SET local_active_total = 999 WHERE singleton = 1")
+    writer.commit()
+    writer.close()
+
+    wal_path = Path(f"{source_db}-wal")
+    assert wal_path.exists() and wal_path.stat().st_size > 0
+    readonly_dir = tmp_path / "readonly"
+    readonly_dir.mkdir()
+    ro_db = readonly_dir / "index.db"
+    shutil.copy2(source_db, ro_db)
+    shutil.copy2(wal_path, Path(f"{ro_db}-wal"))
+    reader.close()
+
+    os.chmod(ro_db, 0o444)
+    os.chmod(readonly_dir, 0o555)
+    try:
+        with pytest.raises(db.IndexAccessError):
+            db.open_db(ro_db, create=False)
+        monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(ro_db))
+        assert cli.main(["status"]) == 1
+        payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+        assert payload["error"] == "index_access_error"
+    finally:
+        os.chmod(readonly_dir, 0o755)
+        os.chmod(ro_db, 0o644)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX permissions",
+)
+def test_zero_byte_readonly_database_returns_index_access_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "readonly.db"
+    db_path.write_bytes(b"")
+    os.chmod(db_path, 0o400)
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+    try:
+        assert cli.main(["sync-index"]) == 1
+        payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+        assert payload["error"] == "index_access_error"
+    finally:
+        os.chmod(db_path, 0o644)
+
+
+def test_missing_column_database_returns_invalid_index(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "missing-column.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("ALTER TABLE findings DROP COLUMN title")
+    conn.close()
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+    assert cli.main(["check", "--doi", "10.1038/s41586-020-00001"]) == 1
+    payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "invalid_index"

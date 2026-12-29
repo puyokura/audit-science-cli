@@ -147,6 +147,83 @@ REQUIRED_TABLES = frozenset(
     }
 )
 
+REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
+    "papers": frozenset(
+        {
+            "paper_key",
+            "pmcid",
+            "doi_normalized",
+            "title",
+            "journal",
+            "field",
+            "year",
+            "citations",
+            "has_correction",
+            "has_expression_of_concern",
+            "is_retracted",
+            "pubpeer_url",
+            "fetched_at",
+            "updated_at",
+        }
+    ),
+    "findings": frozenset(
+        {
+            "id",
+            "paper_key",
+            "pmcid",
+            "doi_normalized",
+            "title",
+            "summary",
+            "issue_type",
+            "severity",
+            "conclusion_impact",
+            "impact_grade",
+            "impact_score",
+            "finding_url",
+            "created_at",
+            "fetched_at",
+            "tombstoned_at",
+        }
+    ),
+    "findings_fts": frozenset(
+        {"finding_id", "paper_title", "finding_title", "summary", "journal", "field"}
+    ),
+    "finding_details": frozenset(
+        {
+            "finding_id",
+            "evidence_json",
+            "verification_script",
+            "verification_output",
+            "verification_sha256",
+            "reviews_json",
+            "raw_json",
+            "fetched_at",
+        }
+    ),
+    "sync_state": frozenset(
+        {
+            "singleton",
+            "coverage",
+            "snapshot_as_of",
+            "last_sync_started_at",
+            "last_sync_finished_at",
+            "upstream_confirmed_total",
+            "upstream_public_list_total",
+            "local_active_total",
+            "local_tombstoned_total",
+        }
+    ),
+    "rate_limit_state": frozenset(
+        {
+            "singleton",
+            "next_allowed_at",
+            "circuit_open_until",
+            "last_status_code",
+            "updated_at",
+        }
+    ),
+}
+
 
 def _apply_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode = WAL;")
@@ -250,14 +327,38 @@ def _probe_metadata(conn: sqlite3.Connection, path: Path) -> tuple[int, int, set
     return int(row[0]), int(version_row[0]), tables
 
 
+def _schema_problems(conn: sqlite3.Connection, tables: set[str]) -> list[str]:
+    problems = [f"missing table {table}" for table in sorted(REQUIRED_TABLES - tables)]
+    for table, required_columns in REQUIRED_COLUMNS.items():
+        if table not in tables:
+            continue
+        try:
+            rows = conn.execute("SELECT name FROM pragma_table_info(?)", (table,)).fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise IndexSchemaError(f"Cannot inspect schema for {table}: {exc}") from exc
+        actual = {str(row[0]) for row in rows}
+        missing = sorted(required_columns - actual)
+        if missing:
+            problems.append(f"{table} missing columns: {', '.join(missing)}")
+    return problems
+
+
 def _initialize_new(path: Path) -> sqlite3.Connection:
     _ensure_parent_dir(path)
-    conn = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        conn = sqlite3.connect(str(path), isolation_level=None)
+    except sqlite3.OperationalError as exc:
+        raise IndexAccessError(f"Cannot open index database {path}: {exc}") from exc
+    except sqlite3.DatabaseError as exc:
+        raise ForeignDatabaseError(f"Not a SQLite database: {path}") from exc
     try:
         _apply_pragmas(conn)
         conn.executescript(DDL)
         conn.execute(f"PRAGMA application_id = {config.APP_ID};")
         conn.execute(f"PRAGMA user_version = {config.SCHEMA_VERSION};")
+    except sqlite3.OperationalError as exc:
+        conn.close()
+        raise IndexAccessError(f"Cannot initialize index database {path}: {exc}") from exc
     except Exception:
         conn.close()
         raise
@@ -302,6 +403,11 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
                 conn.close()
                 raise
         except sqlite3.OperationalError:
+            wal_path = Path(f"{path}-wal")
+            if wal_path.exists() and wal_path.stat().st_size > 0:
+                raise IndexAccessError(
+                    f"Cannot read index database {path} with uncheckpointed WAL in read-only mode"
+                ) from None
             try:
                 conn = _connect_readonly(path, immutable=True)
                 try:
@@ -325,11 +431,10 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
                 )
             if user_version != config.SCHEMA_VERSION:
                 raise SchemaVersionError(user_version, config.SCHEMA_VERSION)
-            missing = REQUIRED_TABLES - tables
-            if missing:
-                missing_list = ", ".join(sorted(missing))
+            problems = _schema_problems(conn, tables)
+            if problems:
                 raise IndexSchemaError(
-                    f"Index database at {path} is missing required tables: {missing_list}"
+                    f"Index database at {path} has incompatible schema: {'; '.join(problems)}"
                 )
         except Exception:
             conn.close()
@@ -365,7 +470,11 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
                     f"Database at {path} is not an audit-science index (application_id={app_id})."
                 )
 
-            if user_version == config.SCHEMA_VERSION and not (REQUIRED_TABLES - tables):
+            try:
+                schema_problems = _schema_problems(probe, tables)
+            except IndexSchemaError:
+                schema_problems = ["uninspectable schema"]
+            if user_version == config.SCHEMA_VERSION and not schema_problems:
                 try:
                     _apply_pragmas(probe)
                 except sqlite3.OperationalError as exc:
