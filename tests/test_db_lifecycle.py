@@ -1249,7 +1249,9 @@ def test_symlink_db_permissions_and_backup_apply_to_real_target(tmp_path: Path) 
 def test_posix_create_lock_times_out_when_held_by_other_fd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import fcntl
+    import importlib
+
+    fcntl: Any = importlib.import_module("fcntl")
 
     target = tmp_path / "index.db"
     lock_path = Path(f"{target}.init.lock")
@@ -1272,7 +1274,9 @@ def test_posix_create_lock_times_out_when_held_by_other_fd(
 def test_posix_create_lock_non_contention_error_is_not_retried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import fcntl
+    import importlib
+
+    fcntl: Any = importlib.import_module("fcntl")
 
     calls: list[int] = []
     real_flock = fcntl.flock

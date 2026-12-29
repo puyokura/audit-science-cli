@@ -611,7 +611,8 @@ def test_read_input_text_accepts_fifo(tmp_path: Path) -> None:
     import threading
 
     fifo_path = tmp_path / "input.fifo"
-    os.mkfifo(fifo_path)
+    mkfifo = vars(os)["mkfifo"]
+    mkfifo(fifo_path)
     writer_done = threading.Event()
 
     def write_fifo() -> None:

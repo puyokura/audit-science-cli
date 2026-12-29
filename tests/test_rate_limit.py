@@ -554,7 +554,9 @@ def test_win32_acquire_os_lock_times_out_on_persistent_contention(
 def test_posix_acquire_os_lock_times_out_when_other_fd_holds_lock(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import fcntl
+    import importlib
+
+    fcntl: Any = importlib.import_module("fcntl")
 
     lock_file = tmp_path / "posix.lock"
     holder_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
@@ -618,7 +620,9 @@ def test_posix_acquire_os_lock_times_out_when_subprocess_holds_lock(
 def test_posix_acquire_os_lock_raises_non_contention_immediately(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, err_no: int
 ) -> None:
-    import fcntl
+    import importlib
+
+    fcntl: Any = importlib.import_module("fcntl")
 
     calls: list[int] = []
 
@@ -644,7 +648,9 @@ def test_posix_acquire_os_lock_raises_non_contention_immediately(
 def test_posix_acquire_os_lock_retries_contention_then_succeeds(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, err_no: int
 ) -> None:
-    import fcntl
+    import importlib
+
+    fcntl: Any = importlib.import_module("fcntl")
 
     operations: list[int] = []
 
