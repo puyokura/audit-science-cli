@@ -419,7 +419,7 @@ def _build_payload(
         payload["truncated_fields"] = truncated_fields.fields
 
     def _serialized_size() -> int:
-        return len(_dumps_json(payload, allow_nan=False))
+        return len(json.dumps(payload, ensure_ascii=True, allow_nan=False)) + 1
 
     if _serialized_size() > MAX_DETAIL_SERIALIZED_CHARS:
         truncated = True
@@ -508,16 +508,62 @@ def _get_tombstone_row(conn: sqlite3.Connection, finding_id: int) -> tuple[Any, 
     return row
 
 
-def _tombstoned_payload(finding_id: int, tombstone_row: tuple[Any, ...]) -> dict[str, Any]:
-    return {
+def _tombstoned_payload(
+    finding_id: int,
+    tombstone_row: tuple[Any, ...],
+    *,
+    max_chars: int = config.DEFAULT_GET_MAX_CHARS,
+) -> dict[str, Any]:
+    truncated_fields: list[str] = []
+
+    def clip(name: str, value: Any) -> Any:
+        if isinstance(value, str) and len(value) > max_chars:
+            truncated_fields.append(name)
+            return value[:max_chars]
+        return value
+
+    payload: dict[str, Any] = {
         "ok": True,
         "status": "tombstoned",
         "finding_id": finding_id,
-        "tombstoned_at": tombstone_row[0],
-        "finding_url": tombstone_row[1],
+        "tombstoned_at": clip("tombstoned_at", tombstone_row[0]),
+        "finding_url": clip("finding_url", tombstone_row[1]),
         "untrusted_external_data": True,
         "safety_note": config.SAFETY_NOTE,
     }
+    if truncated_fields:
+        payload["truncated"] = True
+        payload["truncated_fields"] = truncated_fields
+
+    def serialized_size() -> int:
+        return len(json.dumps(payload, ensure_ascii=True, allow_nan=False)) + 1
+
+    # Reserve one character for the trailing newline written by the CLI.
+    target_limit = MAX_DETAIL_SERIALIZED_CHARS - 1
+    size = serialized_size()
+    while size > target_limit:
+        shrink_key = next(
+            (
+                key
+                for key in ("finding_url", "tombstoned_at")
+                if isinstance(payload.get(key), str) and payload[key]
+            ),
+            None,
+        )
+        if shrink_key is None:
+            break
+        payload["truncated"] = True
+        payload["truncated_fields"] = truncated_fields
+        if shrink_key not in truncated_fields:
+            truncated_fields.append(shrink_key)
+        size = serialized_size()
+        excess = size - target_limit
+        if excess <= 0:
+            break
+        value = payload[shrink_key]
+        payload[shrink_key] = value[: max(0, len(value) - max(1, excess))]
+        size = serialized_size()
+    return payload
 
 
 def _build_from_cache(
@@ -594,7 +640,7 @@ def get_finding_detail(
         (finding_id,),
     ).fetchone()
     if local_row is not None and local_row[0] is not None:
-        return _tombstoned_payload(finding_id, local_row)
+        return _tombstoned_payload(finding_id, local_row, max_chars=max_chars)
 
     cache_row = conn.execute(
         """
@@ -648,7 +694,7 @@ def get_finding_detail(
         if reason is not None and cache_row is not None and stale_usable:
             tombstone_row = _get_tombstone_row(conn, finding_id)
             if tombstone_row is not None:
-                return _tombstoned_payload(finding_id, tombstone_row)
+                return _tombstoned_payload(finding_id, tombstone_row, max_chars=max_chars)
             cached = _build_from_cache(
                 cache_row,
                 finding_id=finding_id,
@@ -678,7 +724,7 @@ def get_finding_detail(
         raise SchemaChangedError("findings.get response has invalid or mismatched finding object")
     tombstone_row = _get_tombstone_row(conn, finding_id)
     if tombstone_row is not None:
-        return _tombstoned_payload(finding_id, tombstone_row)
+        return _tombstoned_payload(finding_id, tombstone_row, max_chars=max_chars)
     evidence_text, script_text, output_text, sha_text, reviews, raw_json = _extract_detail_fields(
         data
     )
@@ -716,7 +762,7 @@ def get_finding_detail(
     )
     tombstone_row = _get_tombstone_row(conn, finding_id)
     if tombstone_row is not None:
-        return _tombstoned_payload(finding_id, tombstone_row)
+        return _tombstoned_payload(finding_id, tombstone_row, max_chars=max_chars)
     return _build_payload(
         data,
         finding_id=finding_id,

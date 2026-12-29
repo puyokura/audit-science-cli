@@ -216,8 +216,208 @@ def test_get_tombstoned_returns_only_deleted_state(
     assert payload["finding_url"] == "https://audit.science/finding/9115"
     assert payload["untrusted_external_data"] is True
     assert payload["safety_note"] == config.SAFETY_NOTE
-    for key in ("finding", "paper", "summary", "verification_script", "evidence_json"):
+    for key in (
+        "finding",
+        "title",
+        "paper",
+        "summary",
+        "script",
+        "evidence",
+        "verification_script",
+        "verification_output",
+        "evidence_json",
+    ):
         assert key not in payload
+
+
+def _assert_bounded_tombstone(payload: dict[str, Any], max_chars: int) -> None:
+    assert payload["ok"] is True
+    assert payload["status"] == "tombstoned"
+    assert payload["untrusted_external_data"] is True
+    assert payload["safety_note"] == config.SAFETY_NOTE
+    assert isinstance(payload["finding_url"], str)
+    assert isinstance(payload["tombstoned_at"], str)
+    assert len(payload["finding_url"]) <= max_chars
+    assert len(payload["tombstoned_at"]) <= max_chars
+    assert (
+        len(json.dumps(payload, ensure_ascii=False, allow_nan=False)) <= MAX_DETAIL_SERIALIZED_CHARS
+    )
+    assert (
+        len(json.dumps(payload, ensure_ascii=True, allow_nan=False)) + 1
+        <= MAX_DETAIL_SERIALIZED_CHARS
+    )
+    for key in (
+        "finding",
+        "title",
+        "paper",
+        "summary",
+        "script",
+        "evidence",
+        "verification_script",
+        "verification_output",
+        "evidence_json",
+    ):
+        assert key not in payload
+
+
+@pytest.mark.parametrize(
+    ("max_chars", "url_len", "tombstoned_len"),
+    [
+        (20_000, 200_000, 150_000),
+        (64, 200_000, 150_000),
+        (1, 200_000, 150_000),
+        (500_000, 200_000, 20),
+        (500_000, 200_000, 150_000),
+    ],
+)
+def test_get_tombstoned_oversized_fields_bounded(
+    tombstoned_index: Path,
+    audit_server: Any,
+    capsys: pytest.CaptureFixture[str],
+    max_chars: int,
+    url_len: int,
+    tombstoned_len: int,
+) -> None:
+    finding_url = "u" * url_len
+    tombstoned_at = "2" * tombstoned_len
+    conn = db.open_db(tombstoned_index)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE findings SET finding_url = ?, tombstoned_at = ?, title = ? WHERE id = 9115",
+            (finding_url, tombstoned_at, "t" * 200_000),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    before = len(audit_server.requests)
+    args = ["get", "9115", "--max-chars", str(max_chars), "--include-script", "--include-evidence"]
+    assert cli.main(args) == 0
+    first_raw = capsys.readouterr()
+    assert first_raw.err == ""
+    assert len(first_raw.out) <= MAX_DETAIL_SERIALIZED_CHARS
+    payload: dict[str, Any] = json.loads(first_raw.out)
+    _assert_bounded_tombstone(payload, max_chars)
+    assert payload["finding_id"] == 9115
+    assert payload["truncated"] is True
+    assert "finding_url" in payload["truncated_fields"]
+    assert len(payload["truncated_fields"]) <= 2
+    assert finding_url.startswith(payload["finding_url"])
+    assert tombstoned_at.startswith(payload["tombstoned_at"])
+    assert json.loads(json.dumps(payload, ensure_ascii=False)) == payload
+    assert len(audit_server.requests) == before
+
+    assert cli.main(args) == 0
+    second_raw = capsys.readouterr()
+    assert second_raw.out == first_raw.out
+
+
+def test_get_tombstoned_ascii_escape_expansion_is_bounded(
+    tombstoned_index: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    conn = db.open_db(tombstoned_index)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE findings SET finding_url = ? WHERE id = 9115",
+            ("😀" * 20_000,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert cli.main(["get", "9115", "--max-chars", "20000"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert len(captured.out) <= MAX_DETAIL_SERIALIZED_CHARS
+    payload: dict[str, Any] = json.loads(captured.out)
+    assert payload["truncated"] is True
+    assert "finding_url" in payload["truncated_fields"]
+
+
+@pytest.mark.parametrize("mode", ["after_fetch", "stale_fallback"])
+def test_get_tombstoned_race_paths_bound_oversized_fields(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    data: dict[str, Any] = fixture_json("finding_get_9113.json")
+    conn = db.open_db(db_env)
+    other_conn = db.open_db(db_env)
+    assert conn is not None and other_conn is not None
+    url = "u" * 200_000
+    ts = "2" * 150_000
+    try:
+        conn.execute(
+            "INSERT INTO papers (paper_key, title, fetched_at, updated_at) "
+            "VALUES ('p9113', 'paper', '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO findings "
+            "(id, paper_key, title, finding_url, fetched_at) "
+            "VALUES (9113, 'p9113', 'finding', "
+            "'https://audit.science/finding/9113', '2026-12-29T00:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO finding_details (finding_id, raw_json, fetched_at) VALUES (9113, ?, ?)",
+            (
+                json.dumps(data, ensure_ascii=False),
+                config.iso_from_datetime(config.utc_now() - timedelta(hours=25)),
+            ),
+        )
+        client = RpcClient(conn, base_url="http://127.0.0.1:1")
+
+        def _tombstone_during_call(finding_id: int) -> dict[str, Any]:
+            other_conn.execute(
+                "UPDATE findings SET tombstoned_at = ?, finding_url = ?, title = ? WHERE id = ?",
+                (ts, url, "t" * 50_000, finding_id),
+            )
+            other_conn.execute("DELETE FROM finding_details WHERE finding_id = ?", (finding_id,))
+            if mode == "stale_fallback":
+                raise RpcNetworkError("boom")
+            return data
+
+        monkeypatch.setattr(client, "get_finding", _tombstone_during_call)
+        max_chars = 60_000
+        payload = get_finding_detail(
+            conn,
+            9113,
+            include_script=True,
+            include_evidence=True,
+            max_chars=max_chars,
+            client=client,
+        )
+        _assert_bounded_tombstone(payload, max_chars)
+        assert payload["finding_id"] == 9113
+        assert payload["truncated"] is True
+        assert {"finding_url", "tombstoned_at"}.issubset(payload["truncated_fields"])
+        assert url.startswith(payload["finding_url"])
+        assert ts.startswith(payload["tombstoned_at"])
+        assert json.loads(json.dumps(payload, ensure_ascii=False)) == payload
+        assert get_finding_detail(conn, 9113, max_chars=max_chars, client=client) == payload
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM finding_details WHERE finding_id = 9113"
+        ).fetchone()
+        assert remaining is not None and remaining[0] == 0
+    finally:
+        other_conn.close()
+        conn.close()
+
+
+def test_get_tombstoned_escape_heavy_fields_stay_bounded_and_round_trip() -> None:
+    from audit_science.details import _tombstoned_payload
+
+    raw_url = '\x00"\\\n' * 40_000
+    payload = _tombstoned_payload(9115, ("2026-12-29T00:00:00Z", raw_url), max_chars=200_000)
+    serialized = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    assert len(serialized) <= MAX_DETAIL_SERIALIZED_CHARS
+    _assert_bounded_tombstone(payload, 200_000)
+    assert payload["truncated"] is True
+    assert "finding_url" in payload["truncated_fields"]
+    assert raw_url.startswith(payload["finding_url"])
+    assert json.loads(serialized) == payload
 
 
 def _expire_cache(db_path: Path) -> None:
