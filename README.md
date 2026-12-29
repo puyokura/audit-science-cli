@@ -54,7 +54,7 @@ cat refs.txt | audit-science check --file -
 
 入力ファイルは UTF-8 と UTF-16（BOM 付き）を厳密にデコードし、UTF-8 として不正なバイト列は置換デコードして ASCII の DOI / PMCID を抽出します（Latin-1・Windows-1252・Shift_JIS などの参考文献に対応し、UTF-8 BOM 付きの同種ファイルも同様に扱います）。NUL を含むバイナリや UTF-16 BOM 付きの不正データは `invalid_input`（終了コード 2）になります。プロセス置換の FIFO も入力に使えます。`stdin` に `.buffer` がない環境でも `--file -` はテキスト読み取りへフォールバックします。
 
-DOI 抽出は日本語の読点・句読点・括弧（`、` `【】` `《》` など）や JATS/PubMed XML タグ（`<ext-link>`、`<xref>`、閉じタグ、属性付きタグ）を境界にし、DOI 直前が英数字でないことを要求します。SICI DOI 内の `<1::...>` セグメントと `;2-4` は保持します。`https://doi.org//10...` や `doi :10...` の接頭辞、PMC 記事サブパス URL、`pmcid:PMC123`、`PMCID: PMC123` も受理します。未閉じの `[` / `<` を含む DOI は拒否します。百分率符号化は `%2F` を `/` に正規化し、生の `%` は改変せず保持し、制御文字・空白・書式文字へ復号される `%00` / `%0a` / `%20` 等は拒否します。`%3F` / `%23` / `%5D` / `%2E%2E` は区切りや末尾句読点として解釈せず小文字 `%xx` のまま保持します。
+DOI 抽出は日本語の読点・句読点・括弧（`、` `【】` `《》` など）や JATS/PubMed XML タグ（`<ext-link>`、`<xref>`、閉じタグ、属性付きタグ）を境界にし、DOI 直前が英数字でないことを要求します。SICI DOI 内の `<1::...>` セグメントと `;2-4` は保持します。`https://doi.org//10...` や `doi :10...` の接頭辞、PMC 記事サブパス URL、`pmcid:PMC123`、`PMCID: PMC123` も受理します。未閉じの `[` / `<` を含む DOI は拒否します。百分率符号化は `%2F` を `/` に正規化し、生の `%` は改変せず保持し、制御文字・空白・書式文字へ復号される `%00` / `%0a` / `%20` 等は拒否します。SICI の括弧・山括弧（`%28`/`%29`/`%3C`/`%3E`）は対応が取れている場合にデコードされ、URL エンコードされた SICI DOI と生 DOI が同じ正規形になります。`%3F` / `%23` / `%5D` / `%2E%2E` は区切りや末尾句読点として解釈せず小文字 `%xx` のまま保持します。
 
 照合対象は正規化済みの識別子（DOI / PMCID）単位で重複排除します。同じ論文でも DOI と PMCID の両方が渡された場合は別の識別子として扱い、`summary.total_checked` では 2 件として数えます。同一 DOI に複数の論文（別 paper_key）が紐づく場合は、論文ごとに hit エントリを分けてメタデータを保持します。この場合 `summary.hits_count` は hit エントリ数（識別子 × paper_key の組）なので `summary.total_checked` を超えることがあります。同じ無効 DOI / PMCID の重複も同じ値なら 1 件にまとめ、異なる無効値は別件として保持します。`--doi`・`--pmcid`・`--file` のすべてが未指定のときだけ `invalid_arguments`（終了コード 2）になります。ファイルが指定されていれば、識別子が 1 件も抽出できなくてもエラーにはせず、`total_checked: 0`・`hits: []`・`attention: []` で終了コード 0 を返します。未同期の場合はファイルを読む前に `index_not_ready`（終了コード 2）を返します。
 
@@ -93,7 +93,7 @@ audit-science get 9113 --include-script --include-evidence --max-chars 20000
 
 `get` はローカルキャッシュを使い、取得時刻から 24 時間以内かつ同期後に取得したキャッシュが有効なら再利用します。未来の取得時刻、非有限数値・孤立サロゲートを含むデータ、`finding` 欠落や ID 不一致のキャッシュ、JSON ネスト深さが 256 を超えるキャッシュは無効として扱い、未来時刻のキャッシュは stale フォールバックにも使いません。キャッシュが無効なら `findings.get` を 1 回だけ呼びます。通信失敗や HTTP 429 のときに有効な古いキャッシュがあれば、`stale: true` と理由を付けて返します。
 
-既定では `verification_script`、`verification_output`、`evidence_json` を含めません。生スクリプトや証拠が必要な場合だけオプションを指定します。長文フィールドと未知フィールドの文字列・辞書キーは `--max-chars` で切り捨て、配列・辞書の件数と入れ子の深さにも上限を設けます。`verification_sha256` は 64 桁の 16 進文字列のみ採用して小文字へ正規化し、不正値は切り捨てとは区別して `truncated` に計上せず破棄します。総量超過時は `verification_script` / `verification_output` / `evidence_json` を公平に配分して縮小し、切り捨て時は `truncated: true` を付けて、固定メタデータを含む最終 JSON を 100,000 文字以内に収めます。削除済み finding は古い要約やスクリプトを返さず、`status: "tombstoned"` だけを返します。上流取得中に finding が tombstone 化された場合も詳細キャッシュを保存せず `status: "tombstoned"` を返します。tombstone 化された finding の詳細キャッシュは同期時に削除されます。
+既定では `verification_script`、`verification_output`、`evidence_json` を含めません。生スクリプトや証拠が必要な場合だけオプションを指定します。長文フィールドと未知フィールドの文字列・辞書キーは `--max-chars` で切り捨て、配列・辞書の件数と入れ子の深さにも上限を設けます。`verification_sha256` は 64 桁の 16 進文字列のみ採用して小文字へ正規化し、不正値は切り捨てとは区別して `truncated` に計上せず破棄します。総量超過時は `verification_script` / `verification_output` / `evidence_json` を公平に配分して縮小し、切り捨て時は `truncated: true` を付けて、固定メタデータを含む最終 JSON を 100,000 文字以内に収めます。削除済み finding は古い要約やスクリプトを返さず、`status: "tombstoned"` だけを返しますが、tombstone 応答も `--max-chars` と 100,000 文字の総量上限を適用します（肥大化した `finding_url` 等は切り捨て）。上流取得中に finding が tombstone 化された場合も詳細キャッシュを保存せず `status: "tombstoned"` を返します。tombstone 化された finding の詳細キャッシュは同期時に削除されます。
 
 finding ID は 1 以上 `2**63 - 1` 以下の整数のみ受け付け、`0`・負数・範囲外の値は上流へ問い合わせず `invalid_arguments`（終了コード 2）で終了します。`--max-chars` は 1 未満を指定するとエラーです。
 
@@ -129,7 +129,7 @@ audit-science status
 | `schema_version_mismatch` | 1 | 読み取り専用コマンドで DB のスキーマ版が不一致 |
 | `invalid_index` | 1 | 必須テーブル・カラム・index欠損、余分な trigger/view/index、FTS5 定義/整合性/内容不一致、外部キー違反、件数不整合、coverage/snapshot矛盾、singleton 行欠損、`rate_limit_state` の非数値、`snapshot_as_of` の不正または未来時刻 |
 | `index_access_error` | 1 | 権限・ロック・I/O による DB オープン失敗、展開できない DB パス、NUL を含む DB パス、WAL checkpoint ビジー、HTTP 排他ロックの作成失敗 |
-| `schema_changed` | 1 | 上流 JSON の破損、JSON 深さ 256 超、必須項目欠損、異常値、非有限数値、孤立サロゲート、ページング整合性違反、メタデータ（重大度・年・引用数・未来日時・URL scheme・userinfo・制御文字・文字列長）の異常 |
+| `schema_changed` | 1 | 上流 JSON の破損、JSON 深さ 256 超、必須項目欠損、None 以外の型逸脱、異常値、非有限数値、孤立サロゲート、ページング整合性違反、メタデータ（重大度・年・引用数・未来日時・URL scheme・userinfo・制御文字・文字列長）の異常 |
 | `sync_count_drop` | 1 | 取得件数が前回比 20% 超で減少 |
 | `sync_incomplete` | 1 | 取得件数と上流件数の大きな乖離、初回空一覧 |
 | `sync_stale` | 1 | 並行する新しい同期が先に適用されたため、古いスナップショットの適用を中止 |
@@ -161,11 +161,11 @@ audit-science status
 
 読み取り専用コマンド（`status` / `check` / `search`）は DB 本体を変更せず、スキーマ不一致時も自動退避しません（SQLite は書き込み可能なディレクトリで WAL モード DB を開く際に `-wal` / `-shm` sidecar を作ることがあります）。書き込みコマンドの `create=True` 経路でスキーマ不一致や必須テーブル欠損を検出した場合だけ、`PRAGMA wal_checkpoint(TRUNCATE)` のうえ `<db_path>.bak` へ 1 世代だけ退避して再作成します。`PRAGMA application_id` が自ツールの値でないファイルには触れず、`foreign_database` で終了します。
 
-DB 検証では必須テーブル・カラム・index に加え、余分な trigger / view / 必須以外の index、`findings_fts` の FTS5 定義・構造・6 列の内容一致（`findings` / `papers` との突合、read-only 時は DB を変更しないようメモリ複製で構造検査）、`papers` との外部キー整合性、`sync_state` と `findings` / `findings_fts` の件数、coverage と snapshot の整合（`not_synced` では snapshot なし・件数 0、`public_list_snapshot_as_of` では snapshot 必須）、singleton 行、`rate_limit_state` の有限数値を検証し、読み取り時は `invalid_index` とします。書き込み時の `create=True` は、findings が空で singleton 行だけが欠けている場合に限り行を復旧して続行し、それ以外の矛盾は退避・再構築します。DB パスが symlink の場合は解決後の実体パスへ統一し、init lock・権限・WAL・退避は実体側に対して行います。退避前の WAL checkpoint がビジー、または NUL を含むパスは `index_access_error` です。排他ロックは `<resolved_db_path>.init.lock` と `<resolved_db_path>.http.lock` に分かれ、POSIX では新規親ディレクトリを `0700`、DB・WAL/SHM・ロックファイルを `0600` で作成します。POSIX の `flock` にも 60 秒のタイムアウトを設けます。
+DB 検証では必須テーブル・カラム・index に加え、余分な trigger / view / 必須以外の index、`findings_fts` の FTS5 定義・構造・6 列の内容一致（`findings` / `papers` との突合、read-only 時は DB を変更しないようメモリ複製で構造検査）、`papers` との外部キー整合性、`sync_state` と `findings` / `findings_fts` の件数、coverage 列挙値（`not_synced` / `public_list_snapshot_as_of` のみ）と snapshot の整合（`not_synced` では snapshot なし・件数 0、`public_list_snapshot_as_of` では snapshot 必須）、singleton 行、`rate_limit_state` の有限数値を検証し、読み取り時は `invalid_index` とします。書き込み時の `create=True` は、findings が空で singleton 行だけが欠けている場合に限り行を復旧して続行し、それ以外の矛盾は退避・再構築します。DB パスが symlink の場合は解決後の実体パスへ統一し、init lock・権限・WAL・退避は実体側に対して行います。退避前の WAL checkpoint がビジー、または NUL を含むパスは `index_access_error` です。排他ロックは `<resolved_db_path>.init.lock` と `<resolved_db_path>.http.lock` に分かれ、POSIX では新規親ディレクトリを `0700`、DB・WAL/SHM・ロックファイルを `0600` で作成します。POSIX の `flock` にも 60 秒のタイムアウトを設けます。
 
 通知（進捗・DB退避）は stderr が切断されている場合や CP932 等でエンコードできない文字を含む場合でも本体処理を中断せず、エンコードできない文字はバックスラッシュ置換で出力します。
 
-読み取り専用環境で未チェックポイントの WAL が残っている場合は、古いスナップショットを返さず `index_access_error` で終了します。
+読み取り専用環境で未チェックポイントの WAL や非空のロールバックジャーナル（`-journal`、ホットジャーナルを含む残留ファイル）が残っている場合は、古い・未ロールバックのスナップショットを返さず `index_access_error` で終了します。
 
 ## AI エージェントでの利用
 
