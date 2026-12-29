@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime
 from typing import Any
@@ -41,20 +42,9 @@ def _merge_inputs(inputs: list[IdentifierInput]) -> list[IdentifierInput]:
     by_key: dict[tuple[str, str], IdentifierInput] = {}
     for item in inputs:
         if item.normalized is None:
-            capped = item.locations[: config.MAX_LOCATIONS_PER_IDENTIFIER]
-            merged.append(
-                IdentifierInput(
-                    identifier_type=item.identifier_type,
-                    raw=item.raw,
-                    normalized=None,
-                    locations=list(capped),
-                    locations_truncated=(
-                        item.locations_truncated or len(item.locations) > len(capped)
-                    ),
-                )
-            )
-            continue
-        key = (item.identifier_type, item.normalized)
+            key = (item.identifier_type, item.raw)
+        else:
+            key = (item.identifier_type, item.normalized)
         existing = by_key.get(key)
         if existing is None:
             capped = item.locations[: config.MAX_LOCATIONS_PER_IDENTIFIER]
@@ -104,6 +94,39 @@ def _finding_dict(row: tuple[Any, ...]) -> dict[str, Any]:
         "impact_grade": row[6],
         "finding_url": row[7],
     }
+
+
+def _truncate_strings(
+    value: Any,
+    cap: int,
+    path: str,
+    truncated_fields: set[str],
+) -> Any:
+    if isinstance(value, str):
+        if cap >= 0 and len(value) > cap:
+            truncated_fields.add(path)
+            return value[:cap]
+        return value
+    if isinstance(value, dict):
+        return {
+            key: _truncate_strings(child, cap, f"{path}.{key}", truncated_fields)
+            for key, child in value.items()
+        }
+    if isinstance(value, list):
+        return [_truncate_strings(child, cap, f"{path}[]", truncated_fields) for child in value]
+    return value
+
+
+def _compact_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "identifier": entry["identifier"],
+        "identifier_type": entry["identifier_type"],
+        "status": entry["status"],
+    }
+
+
+def _serialized_size(payload: dict[str, Any]) -> int:
+    return len(json.dumps(payload, ensure_ascii=True, allow_nan=False))
 
 
 def check_identifiers(
@@ -256,23 +279,149 @@ def check_identifiers(
             no_public_entry["locations_truncated"] = True
         results.append(no_public_entry)
 
-    payload: dict[str, Any] = {
-        "ok": True,
-        **fields,
-        "untrusted_external_data": True,
-        "safety_note": config.SAFETY_NOTE,
-        "truncated": identifiers_truncated or locations_truncated,
-        "identifiers_truncated": identifiers_truncated,
-        "locations_truncated": locations_truncated,
-        "summary": {
-            "total_checked": len(merged),
-            "hits_count": len(hits),
-            "attention_count": len(attention),
-            "no_public_finding_count": no_public_finding_count,
-        },
-        "hits": hits,
-        "attention": attention,
+    summary: dict[str, int] = {
+        "total_checked": len(merged),
+        "hits_count": len(hits),
+        "attention_count": len(attention),
+        "no_public_finding_count": no_public_finding_count,
     }
-    if verbose:
-        payload["results"] = results
+    skipped_count = len(merged_all) - len(merged)
+    if skipped_count:
+        summary["skipped_count"] = skipped_count
+    base_truncated = identifiers_truncated or locations_truncated
+
+    def build_payload(
+        cap: int,
+        results_mode: str,
+        omit_identifiers: bool = False,
+        compact_all: bool = False,
+    ) -> dict[str, Any]:
+        truncated_fields: set[str] = set()
+
+        def clip_entries(entries: list[dict[str, Any]], root: str) -> list[dict[str, Any]]:
+            clipped: list[dict[str, Any]] = []
+            for entry in entries:
+                local_fields: set[str] = set()
+                item = _truncate_strings(entry, cap, f"{root}[]", local_fields)
+                if local_fields:
+                    truncated_fields.update(local_fields)
+                    if isinstance(item, dict):
+                        item["truncated"] = True
+                clipped.append(item)
+            if omit_identifiers:
+                for item in clipped:
+                    if isinstance(item, dict):
+                        item.pop("identifier", None)
+            return clipped
+
+        def compact_entries(entries: list[dict[str, Any]], root: str) -> list[dict[str, Any]]:
+            compacted: list[dict[str, Any]] = []
+            for entry in entries:
+                compact = _compact_entry(entry)
+                if omit_identifiers:
+                    compact.pop("identifier", None)
+                local_fields: set[str] = set()
+                item = _truncate_strings(compact, cap, f"{root}[]", local_fields)
+                if local_fields:
+                    truncated_fields.update(local_fields)
+                if isinstance(item, dict):
+                    item["truncated"] = True
+                compacted.append(item)
+            return compacted
+
+        reduced = results_mode != "full" or omit_identifiers
+        payload: dict[str, Any] = {
+            "ok": True,
+            **fields,
+            "untrusted_external_data": True,
+            "safety_note": config.SAFETY_NOTE,
+            "identifiers_truncated": identifiers_truncated,
+            "locations_truncated": locations_truncated,
+            "summary": summary,
+            "hits": (compact_entries(hits, "hits") if compact_all else clip_entries(hits, "hits")),
+            "attention": (
+                compact_entries(attention, "attention")
+                if compact_all
+                else clip_entries(attention, "attention")
+            ),
+        }
+        if verbose:
+            if results_mode == "full" and not compact_all:
+                payload["results"] = clip_entries(results, "results")
+            else:
+                compacted_results: list[dict[str, Any]] = []
+                for item in results:
+                    compact = _compact_entry(item)
+                    if omit_identifiers:
+                        compact.pop("identifier", None)
+                    local_fields: set[str] = set()
+                    clipped_item = _truncate_strings(
+                        compact,
+                        cap,
+                        "results[]",
+                        local_fields,
+                    )
+                    if local_fields:
+                        truncated_fields.update(local_fields)
+                        if isinstance(clipped_item, dict):
+                            clipped_item["truncated"] = True
+                    compacted_results.append(clipped_item)
+                payload["results"] = compacted_results
+        if truncated_fields or reduced:
+            fields_set = set(truncated_fields)
+            if results_mode != "full":
+                fields_set.add("results")
+            if omit_identifiers:
+                fields_set.add("identifier")
+            if compact_all:
+                fields_set.update({"hits", "attention", "locations"})
+            payload["truncated_fields"] = sorted(fields_set)
+        payload["truncated"] = base_truncated or bool(truncated_fields) or reduced
+        return payload
+
+    cap = config.MAX_DISPLAY_TEXT_CHARS
+    payload = build_payload(cap, "full")
+    if _serialized_size(payload) > config.MAX_CHECK_OUTPUT_CHARS:
+        lo, hi = 0, cap
+        best: dict[str, Any] | None = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = build_payload(mid, "compact")
+            if _serialized_size(candidate) <= config.MAX_CHECK_OUTPUT_CHARS:
+                best = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        payload = best if best is not None else build_payload(0, "compact", omit_identifiers=True)
+    if _serialized_size(payload) > config.MAX_CHECK_OUTPUT_CHARS:
+        lo, hi = 0, cap
+        best = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = build_payload(mid, "compact", compact_all=True)
+            if _serialized_size(candidate) <= config.MAX_CHECK_OUTPUT_CHARS:
+                best = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best is not None:
+            payload = best
+        else:
+            payload = build_payload(
+                0,
+                "compact",
+                omit_identifiers=True,
+                compact_all=True,
+            )
+    if _serialized_size(payload) > config.MAX_CHECK_OUTPUT_CHARS:
+        payload["hits"] = []
+        payload["attention"] = []
+        if verbose:
+            payload["results"] = []
+        fields_set = set(payload.get("truncated_fields", []))
+        fields_set.update({"hits", "attention", "locations"})
+        if verbose:
+            fields_set.add("results")
+        payload["truncated_fields"] = sorted(fields_set)
+        payload["truncated"] = True
     return payload

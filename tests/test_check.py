@@ -9,7 +9,7 @@ import pytest
 
 from audit_science import cli, config, db
 from audit_science.checker import check_identifiers
-from audit_science.models import IdentifierInput
+from audit_science.models import IdentifierInput, Location
 
 
 def _run_check(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, Any], str]:
@@ -272,19 +272,25 @@ def test_check_unsynced_guard_does_not_touch_network(
     assert not db_env.exists()
 
 
-def test_check_duplicate_invalid_identifiers_are_not_collapsed(
+def test_check_duplicate_invalid_identifiers_are_collapsed(
     synced_index: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     exit_code, payload, _ = _run_check(capsys, "--doi", "bad", "--doi", "bad")
     assert exit_code == 0
     assert payload["summary"] == {
-        "total_checked": 2,
+        "total_checked": 1,
         "hits_count": 0,
-        "attention_count": 2,
+        "attention_count": 1,
         "no_public_finding_count": 0,
     }
-    assert len(payload["attention"]) == 2
+    assert len(payload["attention"]) == 1
+
+    exit_code, payload, _ = _run_check(capsys, "--doi", "bad", "--doi", "worse", "--pmcid", "bad")
+    assert exit_code == 0
+    assert payload["summary"]["total_checked"] == 3
+    assert payload["summary"]["attention_count"] == 3
+    assert {item["identifier"] for item in payload["attention"]} == {"bad", "worse"}
 
 
 def test_check_preserves_metadata_for_multiple_papers_sharing_doi(
@@ -442,3 +448,143 @@ def test_check_caps_total_identifiers(
     assert payload["locations_truncated"] is False
     assert payload["summary"]["total_checked"] == config.MAX_CHECK_IDENTIFIERS
     assert payload["summary"]["no_public_finding_count"] == config.MAX_CHECK_IDENTIFIERS
+    assert payload["summary"]["skipped_count"] == 7
+
+
+def test_check_enforces_total_limit_with_many_locations(
+    synced_index: Path,
+) -> None:
+    conn = db.open_db(synced_index, create=False)
+    assert conn is not None
+    try:
+        inputs = []
+        for index in range(120):
+            locations: list[Location] = [
+                {"file": "f" * 200, "line": line, "raw": "r" * 100}
+                for line in range(config.MAX_LOCATIONS_PER_IDENTIFIER)
+            ]
+            inputs.append(
+                IdentifierInput(
+                    identifier_type="doi",
+                    raw="invalid-" + "x" * 200 + str(index),
+                    normalized=None,
+                    locations=locations,
+                )
+            )
+        payload = check_identifiers(conn, inputs, verbose=True)
+    finally:
+        conn.close()
+    assert payload["truncated"] is True
+    assert len(json.dumps(payload, ensure_ascii=True)) <= config.MAX_CHECK_OUTPUT_CHARS
+    assert payload["summary"]["attention_count"] == 120
+    assert len(payload["attention"]) == 120
+
+
+def test_check_enforces_display_and_total_output_limits(
+    synced_index: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = db.open_db(synced_index)
+    assert conn is not None
+    long_title = "Title " + ("あ" * 100_000)
+    long_summary = "Summary " + ("い" * 100_000)
+    long_journal = "Journal " + ("う" * 100_000)
+    dois: list[str] = []
+    try:
+        for index in range(100):
+            finding_id = 97000 + index
+            paper_key = f"PMC{90_000_000 + finding_id}"
+            doi = f"10.1000/bulk-check-{index}"
+            dois.append(doi)
+            conn.execute(
+                "INSERT INTO papers (paper_key, pmcid, doi_normalized, title, journal, "
+                "field, year, citations, has_correction, has_expression_of_concern, "
+                "is_retracted, pubpeer_url, fetched_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, 'oncology', 2026, 1, 0, 0, 0, "
+                "'https://pubpeer.com/', ?, ?)",
+                (
+                    paper_key,
+                    paper_key,
+                    doi,
+                    long_title,
+                    long_journal,
+                    "2026-01-01T00:00:00.000000Z",
+                    "2026-01-01T00:00:00.000000Z",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO findings (id, paper_key, pmcid, doi_normalized, title, "
+                "summary, issue_type, severity, conclusion_impact, impact_grade, "
+                "impact_score, finding_url, created_at, fetched_at, tombstoned_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'data_duplication', 'high', 'minor', 'B', "
+                "10.0, ?, '2026-01-01T00:00:00.000000Z', "
+                "'2026-01-01T00:00:00.000000Z', NULL)",
+                (
+                    finding_id,
+                    paper_key,
+                    paper_key,
+                    doi,
+                    long_title,
+                    long_summary,
+                    f"https://audit.science/finding/{finding_id}",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO findings_fts "
+                "(rowid, finding_id, paper_title, finding_title, summary, journal, field) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'oncology')",
+                (finding_id, str(finding_id), long_title, long_title, long_summary, long_journal),
+            )
+        conn.execute(
+            "UPDATE sync_state SET local_active_total = ("
+            "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NULL"
+            ") WHERE singleton = 1"
+        )
+    finally:
+        conn.close()
+
+    args = ["--verbose"]
+    for doi in dois:
+        args.extend(["--doi", doi])
+    exit_code, payload, stderr = _run_check(capsys, *args)
+    assert exit_code == 0
+    assert stderr == ""
+    assert len(json.dumps(payload, ensure_ascii=False)) <= config.MAX_CHECK_OUTPUT_CHARS
+    assert len(json.dumps(payload, ensure_ascii=True)) <= config.MAX_CHECK_OUTPUT_CHARS
+    assert payload["truncated"] is True
+    assert payload["truncated_fields"]
+    assert len(payload["hits"]) == 100
+    assert payload["summary"]["hits_count"] == 100
+    assert len(payload["results"]) == 100
+    assert all(item["status"] == "finding_present" for item in payload["results"])
+    assert all(
+        set(item) == {"identifier", "identifier_type", "status"} for item in payload["results"]
+    )
+    for hit in payload["hits"]:
+        assert len(hit["paper"]["title"]) <= config.MAX_DISPLAY_TEXT_CHARS
+        assert len(hit["findings"][0]["summary"]) <= config.MAX_DISPLAY_TEXT_CHARS
+        assert hit["truncated"] is True
+
+    # Force budget-driven secondary reduction below MAX_DISPLAY_TEXT_CHARS.
+    monkeypatch.setattr(config, "MAX_CHECK_OUTPUT_CHARS", 300_000)
+    conn = db.open_db(synced_index)
+    assert conn is not None
+    try:
+        inputs = [
+            IdentifierInput(
+                identifier_type="doi",
+                raw=doi,
+                normalized=doi,
+                locations=[],
+            )
+            for doi in dois
+        ]
+        compact = check_identifiers(conn, inputs, verbose=True)
+    finally:
+        conn.close()
+    assert compact["truncated"] is True
+    assert len(compact["hits"]) == 100
+    assert len(compact["summary"].values()) >= 4
+    assert len(json.dumps(compact, ensure_ascii=False)) <= 300_000
+    assert len(json.dumps(compact, ensure_ascii=True)) <= 300_000
