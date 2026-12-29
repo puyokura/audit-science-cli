@@ -92,20 +92,26 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _validate_base_url(value: str) -> str:
-    cleaned = value.strip().rstrip("/")
+    if any(char.isspace() or ord(char) <= 0x20 or 0x7F <= ord(char) <= 0x9F for char in value):
+        raise InvalidBaseUrlError(
+            f"Invalid base_url (contains whitespace or control characters): {value!r}"
+        )
+    cleaned = value.rstrip("/")
     try:
         parts = urllib.parse.urlsplit(cleaned)
+        port = parts.port
+        hostname = parts.hostname
     except ValueError as exc:
         raise InvalidBaseUrlError(f"Invalid base_url: {value!r}") from exc
     if (
         parts.scheme.lower() not in ("http", "https")
         or not parts.netloc
-        or not parts.hostname
+        or not hostname
+        or (port is not None and not 1 <= port <= 65535)
         or parts.query
         or parts.fragment
         or parts.username is not None
         or parts.password is not None
-        or any(char.isspace() for char in parts.netloc)
     ):
         raise InvalidBaseUrlError(
             f"Invalid base_url (expected http/https URL with host): {value!r}"

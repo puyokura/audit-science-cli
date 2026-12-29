@@ -45,6 +45,12 @@ from audit_science.rpc import (
         "https://audit.science/#frag",
         "https://user:pass@audit.science",
         "https://user@audit.science",
+        "http://127.0.0.1:abc",
+        "http://127.0.0.1:99999",
+        "https://audit.science:0",
+        "https://audit.science/a\r\nb",
+        "https://audit.science/a b",
+        "https://audit.science/\n",
     ],
 )
 def test_invalid_base_url_rejected(tmp_path: Path, bad_url: str) -> None:
