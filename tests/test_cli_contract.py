@@ -489,6 +489,23 @@ def test_unexpanded_tilde_db_path_is_rejected(
         config.get_db_path()
 
 
+def test_guessed_tilde_user_home_must_exist(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", "~audit_science_nosuchuser/index.db")
+    monkeypatch.setattr(
+        Path,
+        "expanduser",
+        lambda self: tmp_path / "missing-user" / "index.db",
+    )
+    with pytest.raises(RuntimeError):
+        config.get_db_path()
+
+    monkeypatch.setattr(Path, "expanduser", lambda self: tmp_path / "index.db")
+    assert config.get_db_path() == tmp_path / "index.db"
+
+
 def test_invalid_base_url_cli_returns_invalid_base_url(
     db_env: Path,
     monkeypatch: pytest.MonkeyPatch,

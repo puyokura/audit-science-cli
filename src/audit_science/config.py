@@ -71,6 +71,23 @@ def get_db_path() -> Path:
         expanded = Path(cleaned_override).expanduser()
         if str(expanded).startswith("~"):
             raise RuntimeError("Could not determine home directory.")
+        if (
+            cleaned_override.startswith("~")
+            and len(cleaned_override) > 1
+            and cleaned_override[1] not in "/\\"
+        ):
+            separators = [
+                index for sep in ("/", "\\") if (index := cleaned_override.find(sep)) >= 0
+            ]
+            remainder = cleaned_override[min(separators) + 1 :] if separators else ""
+            remainder_parts = Path(remainder).parts
+            expanded_parts = expanded.parts
+            if len(expanded_parts) < len(remainder_parts):
+                raise RuntimeError("Could not determine home directory.")
+            home_parts = expanded_parts[: len(expanded_parts) - len(remainder_parts)]
+            home_root = Path(*home_parts) if home_parts else Path(".")
+            if not home_root.is_dir():
+                raise RuntimeError("Could not determine home directory.")
         return expanded
     if sys.platform == "win32":
         base = _absolute_env_dir(os.environ.get("LOCALAPPDATA")) or (
