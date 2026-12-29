@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from audit_science import cli, db
+from audit_science import cli, config, db
 from audit_science.rpc import RpcClient
 from audit_science.sync import SyncCountDropError, SyncIncompleteError, sync_index
 
@@ -702,5 +702,71 @@ def test_sync_removes_orphan_papers_and_counts_tombstone_revival_as_updated(
             ).fetchone()[0]
         )
         assert orphan_findings == 0
+    finally:
+        conn.close()
+
+
+def test_sync_deletes_details_for_tombstoned_findings(
+    synced_index: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_base_url(monkeypatch, audit_server)
+    conn = db.open_db(synced_index)
+    assert conn is not None
+    try:
+        conn.execute(
+            "INSERT INTO finding_details "
+            "(finding_id, evidence_json, verification_script, verification_output, "
+            "verification_sha256, reviews_json, raw_json, fetched_at) "
+            "VALUES (9115, '{}', 'script', 'out', 'sha', '[]', '{}', ?)",
+            (config.utc_now_iso(),),
+        )
+    finally:
+        conn.close()
+
+    page1 = fixture_json("findings_list_page1.json")
+    page2 = fixture_json("findings_list_page2.json")
+    kept = page1["items"] + [item for item in page2["items"] if item["id"] == 9116]
+    _configure_routes(audit_server, fixture_json, pages=[_page(kept, total=3)])
+    result = _sync_direct(synced_index, force=True)
+    assert result["counts"]["newly_tombstoned"] == 1
+
+    conn = db.open_db(synced_index)
+    assert conn is not None
+    try:
+        row = conn.execute(
+            "SELECT finding_id FROM finding_details WHERE finding_id = 9115"
+        ).fetchone()
+        assert row is None
+    finally:
+        conn.close()
+
+
+def test_sync_total_pages_safety_limit(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _set_base_url(monkeypatch, audit_server)
+    item = fixture_json("findings_list_page1.json")["items"][0]
+    page = _page([item], total=1, total_pages=config.MAX_SYNC_PAGES + 1)
+    _configure_routes(audit_server, fixture_json, pages=[page])
+    exit_code, payload, _ = _run_sync(capsys)
+    assert exit_code == 1
+    assert payload["error"] == "schema_changed"
+    list_requests = [
+        path for path, _ in audit_server.requests if path.startswith("/rpc/findings.list")
+    ]
+    assert len(list_requests) == 1
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        assert db.get_sync_state(conn).coverage == "not_synced"
     finally:
         conn.close()

@@ -9,7 +9,7 @@ from typing import Any
 
 from . import config, db
 from .models import FindingRecord
-from .rpc import RpcClient
+from .rpc import RpcClient, SchemaChangedError
 
 
 class SyncCountDropError(Exception):
@@ -158,6 +158,11 @@ def sync_index(
             upstream_public_total = page.total
             first_page = False
         total_pages = max(total_pages, page.total_pages)
+        if total_pages > config.MAX_SYNC_PAGES:
+            raise SchemaChangedError(
+                f"findings.list total_pages {total_pages} exceeds safety limit "
+                f"{config.MAX_SYNC_PAGES}"
+            )
         display_total = max(total_pages, 1)
         progress_func(f"Syncing page {page_number}/{display_total}...")
         for item in page.items:
@@ -210,6 +215,10 @@ def sync_index(
             (sync_finished_at,),
         )
         conn.execute(
+            "DELETE FROM finding_details WHERE finding_id IN "
+            "(SELECT id FROM findings WHERE tombstoned_at IS NOT NULL)"
+        )
+        conn.execute(
             "DELETE FROM papers WHERE paper_key NOT IN (SELECT DISTINCT paper_key FROM findings)"
         )
 
@@ -217,9 +226,9 @@ def sync_index(
         conn.execute(
             """
             INSERT INTO findings_fts (
-                finding_id, paper_title, finding_title, summary, journal, field
+                rowid, finding_id, paper_title, finding_title, summary, journal, field
             )
-            SELECT CAST(f.id AS TEXT), p.title, f.title, f.summary, p.journal, p.field
+            SELECT f.id, CAST(f.id AS TEXT), p.title, f.title, f.summary, p.journal, p.field
             FROM findings f
             JOIN papers p ON p.paper_key = f.paper_key
             WHERE f.tombstoned_at IS NULL
