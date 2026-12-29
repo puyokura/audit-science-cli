@@ -6,13 +6,15 @@ import http.client
 import json
 import math
 import sqlite3
-import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
+from collections.abc import Callable
 from contextlib import suppress
-from datetime import UTC
+from datetime import UTC, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -141,7 +143,7 @@ def _read_body_with_deadline(response: Any, deadline: float, max_bytes: int) -> 
     read1 = getattr(response, "read1", None)
     read_chunk = read1 if callable(read1) else response.read
     limit = max_bytes + 1
-    chunks: list[bytes] = []
+    buffer = bytearray()
     total = 0
     while total < limit:
         remaining = deadline - time.monotonic()
@@ -150,13 +152,79 @@ def _read_body_with_deadline(response: Any, deadline: float, max_bytes: int) -> 
         _set_response_socket_timeout(response, max(remaining, 0.001))
         try:
             chunk: bytes = read_chunk(min(_BODY_CHUNK_BYTES, limit - total))
-        except (TimeoutError, urllib.error.URLError) as exc:
-            raise RpcNetworkError("Upstream response timed out") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise RpcNetworkError("Upstream response body read failed") from exc
         if not chunk:
             break
-        chunks.append(chunk)
+        buffer.extend(chunk)
         total += len(chunk)
-    return b"".join(chunks)
+    return bytes(buffer)
+
+
+def _get_all_header_values(headers: Any, name: str) -> list[str]:
+    if headers is None:
+        return []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        values = get_all(name)
+        if values:
+            return [str(value) for value in values]
+    get = getattr(headers, "get", None)
+    if callable(get):
+        value = get(name)
+        return [str(value)] if value is not None else []
+    return []
+
+
+def _validate_content_length(headers: Any, actual_bytes: int) -> None:
+    values = _get_all_header_values(headers, "Content-Length")
+    if not values:
+        return
+    declared: list[int] = []
+    for raw in values:
+        for part in raw.split(","):
+            text = part.strip()
+            if not text or not text.isascii() or not text.isdigit():
+                raise RpcNetworkError("Invalid Content-Length header from upstream")
+            value = int(text)
+            if value > _SQLITE_INT_MAX:
+                raise RpcNetworkError("Content-Length header is out of range")
+            declared.append(value)
+    if not declared or len(set(declared)) != 1:
+        raise RpcNetworkError("Conflicting Content-Length headers from upstream")
+    expected = declared[0]
+    if actual_bytes != expected:
+        raise RpcNetworkError(
+            f"Response body length {actual_bytes} does not match Content-Length {expected}"
+        )
+
+
+def _decompress_gzip(data: bytes, max_bytes: int) -> bytes:
+    """Decompress a gzip payload with a strict cap on decompressed output size."""
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    output = bytearray()
+    try:
+        for offset in range(0, len(data), _BODY_CHUNK_BYTES):
+            piece = data[offset : offset + _BODY_CHUNK_BYTES]
+            while piece:
+                budget = max_bytes + 1 - len(output)
+                if budget <= 0:
+                    raise ResponseTooLargeError(
+                        f"Upstream decompressed response exceeds {max_bytes} bytes"
+                    )
+                output.extend(decompressor.decompress(piece, budget))
+                piece = decompressor.unconsumed_tail
+        budget = max_bytes + 1 - len(output)
+        if budget <= 0:
+            raise ResponseTooLargeError(f"Upstream decompressed response exceeds {max_bytes} bytes")
+        output.extend(decompressor.flush(budget))
+    except zlib.error as exc:
+        raise SchemaChangedError("Upstream gzip response is invalid or corrupt") from exc
+    if len(output) > max_bytes:
+        raise ResponseTooLargeError(f"Upstream decompressed response exceeds {max_bytes} bytes")
+    if not decompressor.eof:
+        raise SchemaChangedError("Upstream gzip response is truncated")
+    return bytes(output)
 
 
 def parse_retry_after(value: str | None) -> float:
@@ -175,8 +243,10 @@ def parse_retry_after(value: str | None) -> float:
             seconds = (parsed - config.utc_now()).total_seconds()
         except (TypeError, ValueError, OverflowError):
             return config.CIRCUIT_BREAKER_DEFAULT_SEC
-    if not math.isfinite(seconds) or seconds <= 0.0:
+    if not math.isfinite(seconds):
         return config.CIRCUIT_BREAKER_DEFAULT_SEC
+    if seconds <= 0.0:
+        return 0.0
     return min(seconds, config.MAX_RETRY_AFTER_SEC)
 
 
@@ -185,15 +255,32 @@ def _reject_json_constant(value: str) -> Any:
 
 
 def _loads_json_strict(text: str) -> Any:
+    max_depth = config.MAX_JSON_DEPTH
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > max_depth:
+                raise SchemaChangedError(
+                    f"Upstream JSON exceeds maximum nesting depth of {max_depth}"
+                )
+        elif char in "]}":
+            depth -= 1
     try:
         return json.loads(text, parse_constant=_reject_json_constant)
     except RecursionError:
-        old_limit = sys.getrecursionlimit()
-        try:
-            sys.setrecursionlimit(max(old_limit, 10_000))
-            return json.loads(text, parse_constant=_reject_json_constant)
-        finally:
-            sys.setrecursionlimit(old_limit)
+        raise SchemaChangedError("Upstream JSON nesting is too deep") from None
 
 
 def _ensure_sqlite_int(value: int, label: str) -> int:
@@ -267,7 +354,8 @@ def _optional_created_at(value: Any) -> str | None:
         parsed = config.parse_utc_iso(value)
     except (ValueError, OverflowError) as exc:
         raise SchemaChangedError("items[].created_at is not a valid ISO-8601 timestamp") from exc
-    if parsed > config.utc_now():
+    future_limit = config.utc_now() + timedelta(seconds=config.CREATED_AT_FUTURE_SKEW_SEC)
+    if parsed > future_limit:
         raise SchemaChangedError("items[].created_at must not be in the future")
     return config.iso_from_datetime(parsed)
 
@@ -299,7 +387,7 @@ def _optional_pubpeer_url(value: Any) -> str | None:
         raise SchemaChangedError("items[].pubpeer_url exceeds maximum text length")
     if not value:
         return None
-    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+    if any(char.isspace() or unicodedata.category(char) in ("Cc", "Cf") for char in value):
         raise SchemaChangedError("items[].pubpeer_url contains whitespace or control characters")
     try:
         parts = urllib.parse.urlsplit(value)
@@ -308,15 +396,45 @@ def _optional_pubpeer_url(value: Any) -> str | None:
         raise SchemaChangedError("items[].pubpeer_url is not a valid URL") from exc
     if parts.scheme.lower() not in ("http", "https") or not parts.netloc or not parts.hostname:
         raise SchemaChangedError("items[].pubpeer_url must be an http/https URL")
+    if parts.username is not None or parts.password is not None:
+        raise SchemaChangedError("items[].pubpeer_url must not include userinfo")
     return value
 
 
 def _optional_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
     if isinstance(value, bool):
         return value
     if isinstance(value, int):
-        return bool(value)
-    return default
+        if value in (0, 1):
+            return bool(value)
+    elif isinstance(value, str):
+        text = value.strip().lower()
+        if text == "true":
+            return True
+        if text == "false":
+            return False
+    raise SchemaChangedError("Boolean field must be a boolean, 'true'/'false', or 0/1")
+
+
+def _first_valid_identifier(
+    candidates: tuple[Any, ...], normalizer: Callable[[str], str | None]
+) -> str | None:
+    for candidate in candidates:
+        if isinstance(candidate, str):
+            _ensure_utf8(candidate, "identifier")
+            if len(candidate) > config.MAX_TEXT_FIELD_CHARS:
+                raise SchemaChangedError("identifier exceeds maximum text length")
+            normalized = normalizer(candidate)
+            if normalized is not None:
+                return normalized
+    return None
+
+
+def _non_blank_optional_str(value: Any, field: str) -> str:
+    text = _bounded_optional_str(value, field)
+    return "" if not text.strip() else text
 
 
 def parse_finding_item(item: Any) -> FindingRecord:
@@ -329,24 +447,11 @@ def parse_finding_item(item: Any) -> FindingRecord:
     title = _require_str(item.get("title"), "items[].title")
     paper_title = _require_str(item.get("paper_title"), "items[].paper_title")
 
-    paper_id = item.get("paper_id")
-    if paper_id is None:
-        paper_id = item.get("pmcid")
-    paper_doi = item.get("paper_doi")
-    if paper_doi is None:
-        paper_doi = item.get("doi")
-    if paper_doi is None:
-        paper_doi = item.get("doi_normalized")
-    if isinstance(paper_id, str):
-        _ensure_utf8(paper_id, "items[].paper_id")
-        if len(paper_id) > config.MAX_TEXT_FIELD_CHARS:
-            raise SchemaChangedError("items[].paper_id exceeds maximum text length")
-    if isinstance(paper_doi, str):
-        _ensure_utf8(paper_doi, "items[].paper_doi")
-        if len(paper_doi) > config.MAX_TEXT_FIELD_CHARS:
-            raise SchemaChangedError("items[].paper_doi exceeds maximum text length")
-    pmcid = normalize_pmcid(paper_id) if isinstance(paper_id, str) else None
-    doi_normalized = normalize_doi(paper_doi) if isinstance(paper_doi, str) else None
+    pmcid = _first_valid_identifier((item.get("paper_id"), item.get("pmcid")), normalize_pmcid)
+    doi_normalized = _first_valid_identifier(
+        (item.get("paper_doi"), item.get("doi"), item.get("doi_normalized")),
+        normalize_doi,
+    )
     if pmcid is None and doi_normalized is None:
         raise SchemaChangedError(
             "findings.list item is missing a usable paper identifier (paper_id/paper_doi)"
@@ -356,14 +461,19 @@ def parse_finding_item(item: Any) -> FindingRecord:
     severity = _bounded_optional_str(item.get("effective_severity"), "items[].effective_severity")
     if not severity:
         severity = _bounded_optional_str(item.get("severity"), "items[].severity")
+    severity = severity.strip().lower()
     if severity and severity not in config.VALID_SEVERITIES:
         raise SchemaChangedError("items[].severity is not a recognized severity")
-    journal = _bounded_optional_str(item.get("journal_canonical"), "items[].journal_canonical")
+    journal = _non_blank_optional_str(item.get("journal_canonical"), "items[].journal_canonical")
     if not journal:
-        journal = _bounded_optional_str(item.get("journal"), "items[].journal")
-    field = _bounded_optional_str(item.get("field_canonical"), "items[].field_canonical")
+        journal = _non_blank_optional_str(item.get("journal"), "items[].journal")
+    field = _non_blank_optional_str(item.get("field_canonical"), "items[].field_canonical")
     if not field:
-        field = _bounded_optional_str(item.get("field"), "items[].field")
+        field = _non_blank_optional_str(item.get("field"), "items[].field")
+
+    impact_score = _optional_float(item.get("impact_score"))
+    if impact_score is not None and impact_score < 0:
+        raise SchemaChangedError("items[].impact_score must not be negative")
 
     summary = _bounded_optional_str(item.get("summary"), "items[].summary")
     issue_type = _bounded_optional_str(item.get("issue_type"), "items[].issue_type")
@@ -388,12 +498,17 @@ def parse_finding_item(item: Any) -> FindingRecord:
             item.get("conclusion_impact"), "items[].conclusion_impact"
         ),
         impact_grade=_bounded_optional_str(item.get("impact_grade"), "items[].impact_grade"),
-        impact_score=_optional_float(item.get("impact_score")),
+        impact_score=impact_score,
         finding_url=f"{config.FINDING_URL_BASE}{finding_id}",
         created_at=_optional_created_at(item.get("created_at")),
         journal=journal,
         field=field,
-        year=_optional_bounded_int(item.get("year"), "items[].year", min_value=1, max_value=9999),
+        year=_optional_bounded_int(
+            item.get("year"),
+            "items[].year",
+            min_value=config.MIN_VALID_YEAR,
+            max_value=config.MAX_VALID_YEAR,
+        ),
         citations=_optional_bounded_int(item.get("citations"), "items[].citations", min_value=0),
         has_correction=_optional_bool(item.get("has_correction")),
         has_expression_of_concern=_optional_bool(item.get("has_expression_of_concern")),
@@ -441,11 +556,12 @@ class RpcClient:
         attempt_index = 0
         while True:
             status: int | None = None
+            status_is_success = False
             retry_after_header: str | None = None
             error_body = ""
             raw_body = b""
             http_exc: urllib.error.HTTPError | None = None
-            content_length_header: str | None = None
+            response_headers: Any = None
             try:
                 with http_request_lock(self.conn):
                     reserve_slot(self.conn)
@@ -455,6 +571,7 @@ class RpcClient:
                         headers={
                             "User-Agent": self.user_agent,
                             "Accept": "application/json",
+                            "Accept-Encoding": "identity",
                         },
                         method="GET",
                     )
@@ -462,19 +579,26 @@ class RpcClient:
                     try:
                         open_timeout = max(deadline - time.monotonic(), 0.001)
                         with self._opener.open(request, timeout=open_timeout) as resp:
-                            content_length_header = resp.headers.get("Content-Length")
+                            response_headers = getattr(resp, "headers", None)
+                            status_value = getattr(resp, "status", None)
+                            if status_value is None:
+                                status_value = resp.getcode()
+                            status = int(status_value)
+                            status_is_success = 200 <= status < 300
                             raw_body = _read_body_with_deadline(
                                 resp, deadline, config.MAX_RESPONSE_BYTES
                             )
                     except urllib.error.HTTPError as exc:
                         http_exc = exc
                         status = int(exc.code)
+                        status_is_success = False
                         retry_after_header = exc.headers.get("Retry-After") if exc.headers else None
                         try:
-                            error_body = _read_body_with_deadline(
-                                exc, deadline, config.MAX_RESPONSE_BYTES
-                            ).decode("utf-8", errors="replace")
-                        except (OSError, http.client.HTTPException, ValueError):
+                            if status != 429:
+                                error_body = _read_body_with_deadline(
+                                    exc, deadline, config.MAX_ERROR_BODY_BYTES
+                                )[: config.MAX_ERROR_BODY_BYTES].decode("utf-8", errors="replace")
+                        except (RpcNetworkError, OSError, http.client.HTTPException, ValueError):
                             error_body = ""
                         finally:
                             exc.close()
@@ -486,31 +610,18 @@ class RpcClient:
                                 f"Upstream returned HTTP 429; pausing requests for "
                                 f"{retry_after:.1f} seconds",
                             ) from exc
-                    if status is None:
-                        if len(raw_body) > config.MAX_RESPONSE_BYTES:
-                            raise ResponseTooLargeError(
-                                f"Upstream response exceeds maximum size of "
-                                f"{config.MAX_RESPONSE_BYTES} bytes"
-                            )
-                        if content_length_header:
-                            try:
-                                expected_length = int(content_length_header.strip())
-                            except ValueError:
-                                expected_length = -1
-                            if expected_length >= 0 and len(raw_body) < expected_length:
-                                raise RpcNetworkError(
-                                    f"Truncated response: expected {expected_length} bytes, "
-                                    f"got {len(raw_body)}"
-                                )
-            except ResponseTooLargeError:
-                raise
-            except RateLimitedError:
+                    if len(raw_body) > config.MAX_RESPONSE_BYTES:
+                        raise ResponseTooLargeError(
+                            f"Upstream response exceeds maximum size of "
+                            f"{config.MAX_RESPONSE_BYTES} bytes"
+                        )
+                    if status_is_success:
+                        _validate_content_length(response_headers, len(raw_body))
+            except (ResponseTooLargeError, RateLimitedError, InvalidBaseUrlError):
                 raise
             except (
                 urllib.error.URLError,
-                TimeoutError,
-                ConnectionResetError,
-                BrokenPipeError,
+                OSError,
                 http.client.HTTPException,
                 RpcNetworkError,
             ) as exc:
@@ -523,7 +634,13 @@ class RpcClient:
                 attempt_index = self._retry_or_raise(network_error, attempt_index)
                 continue
 
-            if status is not None:
+            if status is None:
+                attempt_index = self._retry_or_raise(
+                    RpcNetworkError("Upstream did not return an HTTP status"), attempt_index
+                )
+                continue
+
+            if not status_is_success:
                 if 500 <= status <= 599:
                     server_error = RpcHttpError(
                         status,
@@ -538,14 +655,32 @@ class RpcClient:
                     body=error_body,
                 ) from http_exc
 
+            if status != 200:
+                raise RpcHttpError(
+                    status,
+                    f"Upstream returned unexpected HTTP {status} (expected 200)",
+                )
+
+            body_bytes = self._maybe_decompress_gzip(response_headers, raw_body)
             try:
-                text = raw_body.decode("utf-8")
+                text = body_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise SchemaChangedError("Upstream response is not valid UTF-8") from exc
             try:
                 return _loads_json_strict(text)
+            except SchemaChangedError:
+                raise
             except (json.JSONDecodeError, RecursionError, ValueError) as exc:
                 raise SchemaChangedError("Upstream response is not valid JSON") from exc
+
+    @staticmethod
+    def _maybe_decompress_gzip(headers: Any, raw_body: bytes) -> bytes:
+        encoding = ""
+        if headers is not None and hasattr(headers, "get"):
+            encoding = str(headers.get("Content-Encoding", "") or "").strip().lower()
+        if encoding == "gzip" or "gzip" in encoding.split(","):
+            return _decompress_gzip(raw_body, config.MAX_RESPONSE_BYTES)
+        return raw_body
 
     def get_stats_overview(self) -> StatsOverview:
         data = self._request_json("/rpc/stats.overview")

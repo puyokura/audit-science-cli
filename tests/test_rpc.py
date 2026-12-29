@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import gzip
 import http.client
+import io
 import json
 import math
+import ssl
+import sys
 import threading
 import time
+import tracemalloc
+import urllib.error
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from datetime import timedelta
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -30,6 +37,7 @@ from audit_science.rpc import (
     RpcNetworkError,
     SchemaChangedError,
     _optional_float,
+    _read_body_with_deadline,
     parse_finding_item,
     parse_retry_after,
 )
@@ -145,11 +153,12 @@ def test_response_too_large_rejected(
         ("Infinity", config.CIRCUIT_BREAKER_DEFAULT_SEC),
         ("NaN", config.CIRCUIT_BREAKER_DEFAULT_SEC),
         ("nan", config.CIRCUIT_BREAKER_DEFAULT_SEC),
-        ("0", config.CIRCUIT_BREAKER_DEFAULT_SEC),
-        ("-30", config.CIRCUIT_BREAKER_DEFAULT_SEC),
+        ("0", 0.0),
+        ("-0.5", 0.0),
+        ("-30", 0.0),
         ("1e999", config.CIRCUIT_BREAKER_DEFAULT_SEC),
         ("not-a-date", config.CIRCUIT_BREAKER_DEFAULT_SEC),
-        ("Tue, 15 Nov 1994 12:45:26 GMT", config.CIRCUIT_BREAKER_DEFAULT_SEC),
+        ("Tue, 15 Nov 1994 12:45:26 GMT", 0.0),
         ("Fri, 01 Jan 2100 00:00:00 GMT", config.MAX_RETRY_AFTER_SEC),
         ("999999999", config.MAX_RETRY_AFTER_SEC),
         ("1.5", 1.5),
@@ -703,7 +712,7 @@ def test_slow_drip_total_deadline_retries_and_releases_lock(
     assert lock_state["exited"] == 2
 
 
-def test_slow_drip_429_error_body_uses_total_deadline(
+def test_slow_drip_429_opens_breaker_without_reading_body(
     tmp_path: Path, fast_config: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     body = b'{"error":"rate limited, slow down"}'
@@ -718,15 +727,22 @@ def test_slow_drip_429_error_body_uses_total_deadline(
         try:
             client = RpcClient(conn, base_url=server.base_url)
             started = time.monotonic()
-            with pytest.raises(RpcNetworkError):
+            with pytest.raises(RateLimitedError):
                 client.get_stats_overview()
             elapsed = time.monotonic() - started
+            row = conn.execute(
+                "SELECT circuit_open_until, last_status_code FROM rate_limit_state "
+                "WHERE singleton = 1"
+            ).fetchone()
         finally:
             conn.close()
 
     assert elapsed < 1.0
     assert server.request_count == 1
     assert lock_state["entered"] == lock_state["exited"] == 1
+    assert row is not None
+    assert int(row[1]) == 429
+    assert float(row[0]) > time.time()
 
 
 @pytest.mark.parametrize(
@@ -818,15 +834,32 @@ _BASE_ITEM: dict[str, Any] = {
     [
         {"severity": "bogus"},
         {"effective_severity": "bogus"},
+        {"severity": "High", "effective_severity": "unknown"},
         {"year": -1},
         {"year": 0},
+        {"year": 1799},
         {"year": 10000},
+        {"year": 2201},
         {"year": True},
         {"year": "2020"},
         {"citations": -1},
         {"citations": True},
         {"citations": "5"},
         {"created_at": "2999-01-01T00:00:00Z"},
+        {"impact_score": -1},
+        {"impact_score": -1e308},
+        {"has_correction": "yes"},
+        {"has_correction": 2},
+        {"has_expression_of_concern": "unknown"},
+        {"is_retracted": []},
+        {"pubpeer_url": "https://user@pubpeer.com/publications/X"},
+        {"pubpeer_url": "https://user:pass@pubpeer.com/publications/X"},
+        {"pubpeer_url": "https://pubpeer.com/\u200bpublications/X"},
+        {"pubpeer_url": "https://pubpeer.com/\u200dabc"},
+        {"pubpeer_url": "https://pubpeer.com/\ufeffabc"},
+        {"pubpeer_url": "https://pubpeer.com/\x00abc"},
+        {"pubpeer_url": "https://pubpeer.com/\x85abc"},
+        {"pubpeer_url": "https://pubpeer.com/\u00a0abc"},
         {"pubpeer_url": "javascript:alert(1)"},
         {"pubpeer_url": "ftp://pubpeer.com/publications/X"},
         {"pubpeer_url": "http://"},
@@ -845,13 +878,16 @@ def test_parse_finding_item_accepts_valid_metadata_boundaries() -> None:
         _BASE_ITEM,
         severity="low",
         effective_severity="critical",
-        year=1,
+        year=1800,
         citations=0,
         pubpeer_url="https://pubpeer.com/publications/ABC",
     )
     record = parse_finding_item(item)
     assert record.severity == "critical"
-    assert record.year == 1 and record.citations == 0
+    assert record.year == 1800 and record.citations == 0
+
+    max_year = parse_finding_item(dict(_BASE_ITEM, year=2200))
+    assert max_year.year == 2200
 
     nullable = parse_finding_item(
         dict(_BASE_ITEM, year=None, citations=None, pubpeer_url=None, created_at=None)
@@ -909,6 +945,496 @@ def test_parse_finding_item_rejects_created_at_after_now(
 ) -> None:
     now = config.utc_now()
     monkeypatch.setattr(config, "utc_now", lambda: now)
-    future = config.iso_from_datetime(now + timedelta(microseconds=1))
+    within_skew = config.iso_from_datetime(
+        now + timedelta(seconds=config.CREATED_AT_FUTURE_SKEW_SEC - 1)
+    )
+    assert parse_finding_item(dict(_BASE_ITEM, created_at=within_skew)).created_at is not None
+
+    beyond_skew = config.iso_from_datetime(
+        now + timedelta(seconds=config.CREATED_AT_FUTURE_SKEW_SEC + 1)
+    )
     with pytest.raises(SchemaChangedError):
-        parse_finding_item(dict(_BASE_ITEM, created_at=future))
+        parse_finding_item(dict(_BASE_ITEM, created_at=beyond_skew))
+
+
+# --- Issue #71: iterative JSON depth guard without recursion-limit escalation ---
+
+
+def test_deep_json_rejected_without_recursionlimit_change(
+    audit_server: ScriptedServer,
+    tmp_path: Path,
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deep_body = b"[" * 9000 + b"]" * 9000
+    audit_server.add_route("/rpc/stats.overview", deep_body)
+    original_limit = sys.getrecursionlimit()
+
+    def fail_if_raised(limit: int) -> None:
+        raise AssertionError(f"setrecursionlimit must not be called (got {limit})")
+
+    monkeypatch.setattr(sys, "setrecursionlimit", fail_if_raised)
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url=audit_server.base_url)
+        with pytest.raises(SchemaChangedError):
+            client.get_stats_overview()
+        assert sys.getrecursionlimit() == original_limit
+    finally:
+        conn.close()
+
+
+def test_deep_json_rejected_in_small_stack_thread() -> None:
+    old_size = threading.stack_size(256 * 1024)
+    errors: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            rpc._loads_json_strict("[" * 9000 + "]" * 9000)
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        thread = threading.Thread(target=target)
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    finally:
+        threading.stack_size(old_size)
+    assert len(errors) == 1 and isinstance(errors[0], SchemaChangedError)
+
+
+@pytest.mark.parametrize(
+    ("text", "ok"),
+    [
+        ('{"a": "[[[[\\\\\\"{" , "b": [1, {"c": 2}]}', True),
+        ("[" * config.MAX_JSON_DEPTH + "]" * config.MAX_JSON_DEPTH, True),
+        ("[" * (config.MAX_JSON_DEPTH + 1) + "]" * (config.MAX_JSON_DEPTH + 1), False),
+        ('{"s": "unterminated [", "x": 1}', True),
+    ],
+)
+def test_json_depth_scanner_handles_strings_and_escapes(text: str, ok: bool) -> None:
+    if ok:
+        rpc._loads_json_strict(text)
+    else:
+        with pytest.raises(SchemaChangedError):
+            rpc._loads_json_strict(text)
+
+
+# --- Issue #77: 429 breaker resilience, bounded error bodies, TLS/conn retries ---
+
+
+def _fake_response(
+    body: bytes = b'{"total_papers": 1, "confirmed_findings": 1}',
+    *,
+    status: int = 200,
+    headers: Any = None,
+    chunk_size: int = 65536,
+) -> Any:
+    class _Resp:
+        def __init__(self) -> None:
+            self.headers = headers if headers is not None else Message()
+            self.status = status
+            self._buf = bytearray(body)
+            self._chunk_size = chunk_size
+
+        def getcode(self) -> int:
+            return self.status
+
+        def read1(self, amt: int = -1) -> bytes:
+            if not self._buf:
+                return b""
+            n = min(len(self._buf), amt if amt > 0 else self._chunk_size)
+            out = bytes(self._buf[:n])
+            del self._buf[:n]
+            return out
+
+        def read(self, amt: int = -1) -> bytes:
+            return self.read1(amt)
+
+        def close(self) -> None:
+            return None
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+
+    return _Resp()
+
+
+def test_429_body_read_failure_still_opens_breaker(
+    tmp_path: Path,
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_calls = {"count": 0}
+
+    def failing_read(response: Any, deadline: float, max_bytes: int) -> bytes:
+        read_calls["count"] += 1
+        raise RpcNetworkError("body read timed out")
+
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url="https://audit.science")
+        headers_429 = Message()
+        headers_429["Retry-After"] = "12"
+        exc_429 = urllib.error.HTTPError(
+            "https://audit.science/rpc/stats.overview",
+            429,
+            "Too Many Requests",
+            headers_429,
+            io.BytesIO(b"slow"),
+        )
+
+        def raise_429(*args: Any, **kwargs: Any) -> Any:
+            raise exc_429
+
+        monkeypatch.setattr(client._opener, "open", raise_429)
+        monkeypatch.setattr(rpc, "_read_body_with_deadline", failing_read)
+        with pytest.raises(RateLimitedError) as exc_info:
+            client.get_stats_overview()
+        assert exc_info.value.retry_after == 12.0
+        assert read_calls["count"] == 0
+        row = conn.execute(
+            "SELECT circuit_open_until, last_status_code FROM rate_limit_state WHERE singleton = 1"
+        ).fetchone()
+        assert row is not None and int(row[1]) == 429
+        assert float(row[0]) >= time.time() + 10
+    finally:
+        conn.close()
+
+
+def test_500_body_read_failure_still_classified_and_retried(
+    tmp_path: Path,
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config, "RETRY_MAX_ATTEMPTS", 1)
+    seen_max_bytes: list[int] = []
+
+    def failing_read(response: Any, deadline: float, max_bytes: int) -> bytes:
+        seen_max_bytes.append(max_bytes)
+        raise OSError("connection reset while reading error body")
+
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url="https://audit.science")
+
+        def raise_500(*args: Any, **kwargs: Any) -> Any:
+            raise urllib.error.HTTPError(
+                "https://audit.science/rpc/stats.overview",
+                500,
+                "Server Error",
+                Message(),
+                io.BytesIO(b"boom"),
+            )
+
+        monkeypatch.setattr(client._opener, "open", raise_500)
+        monkeypatch.setattr(rpc, "_read_body_with_deadline", failing_read)
+        with pytest.raises(RpcHttpError) as exc_info:
+            client.get_stats_overview()
+        assert exc_info.value.status_code == 500
+        assert seen_max_bytes and all(v == config.MAX_ERROR_BODY_BYTES for v in seen_max_bytes)
+    finally:
+        conn.close()
+
+
+def test_error_body_is_bounded_on_real_4xx(
+    audit_server: ScriptedServer,
+    tmp_path: Path,
+    fast_config: None,
+) -> None:
+    audit_server.add_route("/rpc/stats.overview", b"x" * 1_000_000, status=400)
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url=audit_server.base_url)
+        with pytest.raises(RpcHttpError) as exc_info:
+            client.get_stats_overview()
+        assert exc_info.value.status_code == 400
+        assert len(exc_info.value.body.encode("utf-8")) <= config.MAX_ERROR_BODY_BYTES
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "error_factory",
+    [
+        lambda: ssl.SSLError("tls read failure"),
+        lambda: ConnectionAbortedError("connection aborted"),
+        lambda: ConnectionResetError("connection reset"),
+        lambda: OSError("generic socket error"),
+    ],
+)
+def test_success_body_transient_errors_are_retried(
+    audit_server: ScriptedServer,
+    tmp_path: Path,
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    error_factory: Any,
+) -> None:
+    audit_server.add_route("/rpc/stats.overview", {"total_papers": 42, "confirmed_findings": 7})
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url=audit_server.base_url)
+        real_open = client._opener.open
+        calls = {"count": 0}
+
+        def flaky_open(request: Any, timeout: float = 30.0) -> Any:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                resp = _fake_response(b"")
+
+                def broken_read1(amt: int = -1) -> bytes:
+                    raise error_factory()
+
+                resp.read1 = broken_read1
+                return resp
+            return real_open(request, timeout=timeout)
+
+        monkeypatch.setattr(client._opener, "open", flaky_open)
+        stats = client.get_stats_overview()
+        assert stats.total_papers == 42 and stats.confirmed_findings == 7
+        assert calls["count"] == 2
+    finally:
+        conn.close()
+
+
+# --- Issue #79: metadata tolerance and fallbacks ---
+
+
+def test_finding_metadata_tolerates_minor_variations(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = config.utc_now()
+    monkeypatch.setattr(config, "utc_now", lambda: now)
+    record = parse_finding_item(
+        dict(
+            _BASE_ITEM,
+            paper_id="bad",
+            pmcid="pmc999",
+            paper_doi="",
+            doi="10.1000/Fallback",
+            severity="High",
+            journal_canonical="   ",
+            journal="Nature",
+            field_canonical=" \t ",
+            field="biology",
+            created_at=config.iso_from_datetime(now + timedelta(seconds=2)),
+            has_correction="TRUE",
+            has_expression_of_concern="False",
+            is_retracted=1,
+            impact_score=0,
+        )
+    )
+    assert record.pmcid == "PMC999"
+    assert record.paper_key == "PMC999"
+    assert record.doi_normalized == "10.1000/fallback"
+    assert record.severity == "high"
+    assert record.journal == "Nature"
+    assert record.field == "biology"
+    assert record.has_correction is True
+    assert record.has_expression_of_concern is False
+    assert record.is_retracted is True
+    assert record.impact_score == 0.0
+
+    doi_fallback = parse_finding_item(
+        dict(
+            _BASE_ITEM,
+            paper_id="",
+            paper_doi="not a doi",
+            doi=None,
+            doi_normalized="https://doi.org/10.5555/ABC",
+            journal_canonical="  ",
+            journal="",
+            field_canonical="",
+            field="   ",
+        )
+    )
+    assert doi_fallback.doi_normalized == "10.5555/abc"
+    assert doi_fallback.pmcid is None
+    assert doi_fallback.journal == "" and doi_fallback.field == ""
+
+
+# --- Issue #85: 1-byte chunk memory boundedness ---
+
+
+def test_one_byte_chunks_memory_stays_proportional() -> None:
+    size = 50_000
+
+    class OneByteStream:
+        def __init__(self) -> None:
+            self.remaining = size
+
+        def read1(self, amt: int = -1) -> bytes:
+            if self.remaining <= 0:
+                return b""
+            self.remaining -= 1
+            return b"a"
+
+    tracemalloc.start()
+    try:
+        result = _read_body_with_deadline(OneByteStream(), time.monotonic() + 30.0, size + 10)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result == b"a" * size
+    assert peak < 2_000_000
+
+
+def test_one_byte_chunk_http_response_parses(
+    tmp_path: Path, fast_config: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b'{"total_papers": 7, "confirmed_findings": 3}'
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url="https://audit.science")
+        monkeypatch.setattr(
+            client._opener, "open", lambda *a, **k: _fake_response(payload, chunk_size=1)
+        )
+        stats = client.get_stats_overview()
+        assert stats.total_papers == 7 and stats.confirmed_findings == 3
+    finally:
+        conn.close()
+
+
+# --- Issue #87: HTTP semantics, Retry-After, gzip, Content-Length, types ---
+
+
+@pytest.mark.parametrize("status", [202, 204])
+def test_non_200_2xx_is_http_error_not_schema_changed(
+    audit_server: ScriptedServer, tmp_path: Path, fast_config: None, status: int
+) -> None:
+    audit_server.add_route("/rpc/stats.overview", b"", status=status)
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url=audit_server.base_url)
+        with pytest.raises(RpcHttpError) as exc_info:
+            client.get_stats_overview()
+        assert exc_info.value.status_code == status
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("body", [b"", b"not json"])
+def test_200_empty_or_non_json_stays_schema_changed(
+    audit_server: ScriptedServer, tmp_path: Path, fast_config: None, body: bytes
+) -> None:
+    audit_server.add_route("/rpc/stats.overview", body, status=200)
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        with pytest.raises(SchemaChangedError):
+            RpcClient(conn, base_url=audit_server.base_url).get_stats_overview()
+    finally:
+        conn.close()
+
+
+def test_gzip_response_is_decompressed_and_identity_requested(
+    audit_server: ScriptedServer,
+    tmp_path: Path,
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compressed = gzip.compress(b'{"total_papers": 123, "confirmed_findings": 45}')
+    audit_server.add_route("/rpc/stats.overview", compressed, headers={"Content-Encoding": "gzip"})
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url=audit_server.base_url)
+        seen_encodings: list[str | None] = []
+        real_open = client._opener.open
+
+        def spy_open(request: Any, timeout: float = 30.0) -> Any:
+            seen_encodings.append(request.get_header("Accept-encoding"))
+            return real_open(request, timeout=timeout)
+
+        monkeypatch.setattr(client._opener, "open", spy_open)
+        stats = client.get_stats_overview()
+        assert stats.total_papers == 123 and stats.confirmed_findings == 45
+        assert seen_encodings == ["identity"]
+    finally:
+        conn.close()
+
+
+def test_gzip_bomb_and_invalid_gzip_classified(
+    audit_server: ScriptedServer,
+    tmp_path: Path,
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config, "MAX_RESPONSE_BYTES", 1024)
+    bomb = gzip.compress(b'{"pad":"' + b"a" * 50_000 + b'"}')
+    assert len(bomb) < 1024
+    audit_server.add_route("/rpc/stats.overview", bomb, headers={"Content-Encoding": "gzip"})
+    audit_server.add_route(
+        "/rpc/findings.get", b"not-gzip-at-all", headers={"Content-Encoding": "gzip"}
+    )
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url=audit_server.base_url)
+        with pytest.raises(ResponseTooLargeError):
+            client.get_stats_overview()
+        with pytest.raises(SchemaChangedError):
+            client.get_finding(1)
+    finally:
+        conn.close()
+
+
+def test_conflicting_or_invalid_content_length_rejected(
+    tmp_path: Path, fast_config: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b'{"total_papers": 1, "confirmed_findings": 1}'
+
+    def headers_with(*values: str) -> Message:
+        msg = Message()
+        for value in values:
+            msg["Content-Length"] = value
+        return msg
+
+    cases = [
+        headers_with(str(len(payload)), str(len(payload) + 5)),
+        headers_with("abc"),
+        headers_with("-5"),
+        headers_with(str(len(payload) + 5)),
+        headers_with(str(len(payload) - 2)),
+    ]
+    for hdrs in cases:
+        conn = db.open_db(tmp_path / f"{len(str(hdrs))}_{id(hdrs)}.db")
+        assert conn is not None
+        try:
+            client = RpcClient(conn, base_url="https://audit.science")
+            monkeypatch.setattr(
+                client._opener, "open", lambda *a, h=hdrs, **k: _fake_response(payload, headers=h)
+            )
+            with pytest.raises(RpcNetworkError):
+                client.get_stats_overview()
+        finally:
+            conn.close()
+
+
+def test_gzip_content_length_checked_against_compressed_bytes(
+    tmp_path: Path, fast_config: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    compressed = gzip.compress(b'{"total_papers": 1, "confirmed_findings": 1}')
+    hdrs = Message()
+    hdrs["Content-Encoding"] = "gzip"
+    hdrs["Content-Length"] = str(len(compressed))
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        client = RpcClient(conn, base_url="https://audit.science")
+        monkeypatch.setattr(
+            client._opener, "open", lambda *a, **k: _fake_response(compressed, headers=hdrs)
+        )
+        stats = client.get_stats_overview()
+        assert stats.total_papers == 1
+    finally:
+        conn.close()
