@@ -532,7 +532,10 @@ def test_readonly_directory_with_uncheckpointed_wal_raises_index_access_error(
     source_db = source_dir / "index.db"
     conn = db.open_db(source_db)
     assert conn is not None
-    conn.execute("UPDATE sync_state SET local_active_total = 1 WHERE singleton = 1")
+    conn.execute(
+        "UPDATE sync_state SET coverage = 'public_list_snapshot_as_of', "
+        "snapshot_as_of = '2026-01-02T03:04:05+00:00' WHERE singleton = 1"
+    )
     conn.close()
 
     reader = sqlite3.connect(str(source_db))
@@ -540,7 +543,9 @@ def test_readonly_directory_with_uncheckpointed_wal_raises_index_access_error(
     reader.execute("SELECT local_active_total FROM sync_state").fetchone()
     writer = sqlite3.connect(str(source_db))
     writer.execute("PRAGMA wal_autocheckpoint = 0")
-    writer.execute("UPDATE sync_state SET local_active_total = 999 WHERE singleton = 1")
+    writer.execute(
+        "UPDATE sync_state SET coverage = 'not_synced', snapshot_as_of = NULL WHERE singleton = 1"
+    )
     writer.commit()
     writer.close()
 
@@ -604,3 +609,348 @@ def test_missing_column_database_returns_invalid_index(
     assert cli.main(["check", "--doi", "10.1038/s41586-020-00001"]) == 1
     payload: dict[str, Any] = json.loads(capsys.readouterr().out)
     assert payload["error"] == "invalid_index"
+
+
+def _insert_consistent_finding(conn: sqlite3.Connection, finding_id: int) -> None:
+    now = "2026-01-02T03:04:05+00:00"
+    paper_key = f"PMC{finding_id}"
+    conn.execute(
+        "INSERT INTO papers (paper_key, title, fetched_at, updated_at) VALUES (?, ?, ?, ?)",
+        (paper_key, f"Paper {finding_id}", now, now),
+    )
+    conn.execute(
+        "INSERT INTO findings (id, paper_key, title, finding_url, fetched_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (finding_id, paper_key, f"Finding {finding_id}", f"https://example.test/{finding_id}", now),
+    )
+    conn.execute(
+        "INSERT INTO findings_fts (rowid, finding_id, paper_title, finding_title) "
+        "VALUES (?, ?, ?, ?)",
+        (finding_id, str(finding_id), f"Paper {finding_id}", f"Finding {finding_id}"),
+    )
+    conn.execute(
+        "UPDATE sync_state SET local_active_total = ("
+        "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NULL"
+        "), local_tombstoned_total = ("
+        "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NOT NULL"
+        ") WHERE singleton = 1"
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX permissions and symlinks",
+)
+def test_symlink_readonly_wal_checks_resolved_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_db = source_dir / "index.db"
+    conn = db.open_db(source_db)
+    assert conn is not None
+    conn.execute(
+        "UPDATE sync_state SET coverage = 'public_list_snapshot_as_of', "
+        "snapshot_as_of = '2026-01-02T03:04:05+00:00' WHERE singleton = 1"
+    )
+    conn.close()
+
+    reader = sqlite3.connect(str(source_db))
+    reader.execute("BEGIN")
+    reader.execute("SELECT coverage FROM sync_state").fetchall()
+    writer = sqlite3.connect(str(source_db))
+    writer.execute("PRAGMA wal_autocheckpoint = 0")
+    writer.execute("UPDATE sync_state SET coverage = 'not_synced' WHERE singleton = 1")
+    writer.commit()
+    writer.close()
+
+    real_dir = tmp_path / "real"
+    link_dir = tmp_path / "links"
+    real_dir.mkdir()
+    link_dir.mkdir()
+    real_db = real_dir / "index.db"
+    shutil.copy2(source_db, real_db)
+    shutil.copy2(Path(f"{source_db}-wal"), Path(f"{real_db}-wal"))
+    reader.close()
+
+    link_db = link_dir / "index.db"
+    link_db.symlink_to(real_db)
+    os.chmod(real_db, 0o444)
+    os.chmod(Path(f"{real_db}-wal"), 0o444)
+    os.chmod(real_dir, 0o555)
+    try:
+        with pytest.raises(db.IndexAccessError):
+            db.open_db(link_db, create=False)
+        monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(link_db))
+        assert cli.main(["status"]) == 1
+        payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+        assert payload["error"] == "index_access_error"
+    finally:
+        os.chmod(real_dir, 0o755)
+        os.chmod(real_db, 0o644)
+        os.chmod(Path(f"{real_db}-wal"), 0o644)
+
+
+def test_non_fts5_findings_fts_rejected_and_rebuilt(tmp_path: Path) -> None:
+    db_path = tmp_path / "plain-fts.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("DROP TABLE findings_fts")
+    conn.execute(
+        "CREATE TABLE findings_fts ("
+        "finding_id TEXT, paper_title TEXT, finding_title TEXT, "
+        "summary TEXT, journal TEXT, field TEXT)"
+    )
+    conn.close()
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+
+    rebuilt = db.open_db(db_path, create=True)
+    assert rebuilt is not None
+    try:
+        row = rebuilt.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'findings_fts'"
+        ).fetchone()
+        assert row is not None and "fts5" in str(row[0]).lower()
+    finally:
+        rebuilt.close()
+    assert Path(f"{db_path}.bak").exists()
+
+
+def test_non_fts5_findings_fts_returns_invalid_index(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "plain-fts-cli.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("DROP TABLE findings_fts")
+    conn.execute("CREATE TABLE findings_fts (finding_id TEXT, title TEXT)")
+    conn.close()
+
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+    assert cli.main(["search", "foo"]) == 1
+    payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "invalid_index"
+
+
+def test_foreign_key_violation_rejected_on_read_and_rebuilt_on_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "orphan-finding.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    _insert_consistent_finding(conn, 1)
+    conn.close()
+
+    raw = sqlite3.connect(str(db_path))
+    raw.execute("DELETE FROM papers WHERE paper_key = 'PMC1'")
+    raw.commit()
+    raw.close()
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+    assert cli.main(["status"]) == 1
+    payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "invalid_index"
+
+    rebuilt = db.open_db(db_path, create=True)
+    assert rebuilt is not None
+    rebuilt.close()
+    assert Path(f"{db_path}.bak").exists()
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "active_count",
+        "tombstoned_count",
+        "missing_fts",
+        "wrong_fts_row",
+        "tombstoned_in_fts",
+    ],
+)
+def test_findings_and_fts_count_mismatches_rejected(tmp_path: Path, corruption: str) -> None:
+    db_path = tmp_path / f"{corruption}.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    _insert_consistent_finding(conn, 1)
+    if corruption == "active_count":
+        conn.execute("UPDATE sync_state SET local_active_total = 99 WHERE singleton = 1")
+    elif corruption == "tombstoned_count":
+        conn.execute("UPDATE sync_state SET local_tombstoned_total = 5 WHERE singleton = 1")
+    elif corruption == "missing_fts":
+        conn.execute("DELETE FROM findings_fts")
+    elif corruption == "wrong_fts_row":
+        # Row count still matches active findings, but no row belongs to finding 1.
+        conn.execute("DELETE FROM findings_fts")
+        conn.execute(
+            "INSERT INTO findings_fts (rowid, finding_id, paper_title, finding_title) "
+            "VALUES (999, '999', 'Other', 'Other')"
+        )
+    elif corruption == "tombstoned_in_fts":
+        conn.execute("UPDATE findings SET tombstoned_at = '2026-01-03T00:00:00+00:00' WHERE id = 1")
+        conn.execute(
+            "UPDATE sync_state SET local_active_total = 0, local_tombstoned_total = 1 "
+            "WHERE singleton = 1"
+        )
+    conn.close()
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+
+    rebuilt = db.open_db(db_path, create=True)
+    assert rebuilt is not None
+    rebuilt.close()
+    assert Path(f"{db_path}.bak").exists()
+
+
+@pytest.mark.parametrize("table", ["sync_state", "rate_limit_state", "both"])
+def test_missing_singleton_rows_detected_and_recovered(tmp_path: Path, table: str) -> None:
+    db_path = tmp_path / f"singleton-{table}.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("CREATE TABLE marker (value TEXT)")
+    conn.execute("INSERT INTO marker (value) VALUES ('keep')")
+    if table in ("sync_state", "both"):
+        conn.execute("DELETE FROM sync_state")
+    if table in ("rate_limit_state", "both"):
+        conn.execute("DELETE FROM rate_limit_state")
+    conn.close()
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+
+    reopened = db.open_db(db_path, create=True)
+    assert reopened is not None
+    try:
+        for name in ("sync_state", "rate_limit_state"):
+            row = reopened.execute(f"SELECT COUNT(*) FROM {name} WHERE singleton = 1").fetchone()
+            assert row is not None and int(row[0]) == 1
+        assert reopened.execute("SELECT value FROM marker").fetchone()[0] == "keep"
+    finally:
+        reopened.close()
+    assert not Path(f"{db_path}.bak").exists()
+
+
+def test_missing_singleton_row_preserves_existing_findings(tmp_path: Path) -> None:
+    db_path = tmp_path / "singleton-with-findings.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    _insert_consistent_finding(conn, 7)
+    conn.execute("DELETE FROM sync_state")
+    conn.close()
+
+    reopened = db.open_db(db_path, create=True)
+    assert reopened is not None
+    try:
+        assert reopened.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 1
+        assert db.get_sync_state(reopened).local_active_total == 1
+    finally:
+        reopened.close()
+    assert not Path(f"{db_path}.bak").exists()
+
+
+def test_unresolvable_home_in_db_path_raises_index_access_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", "~audit_science_nosuchuser_8f31c2/index.db")
+    with pytest.raises(db.IndexAccessError):
+        db.open_db(create=False)
+    with pytest.raises(db.IndexAccessError):
+        db.open_db(create=True)
+
+    assert cli.main(["status"]) == 1
+    payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "index_access_error"
+
+
+def test_db_parent_regular_file_raises_index_access_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocker = tmp_path / "regular-file"
+    blocker.write_text("not a directory", encoding="utf-8")
+    db_path = blocker / "index.db"
+
+    with pytest.raises(db.IndexAccessError):
+        db.open_db(db_path, create=True)
+    with pytest.raises(db.IndexAccessError):
+        db.open_db(db_path, create=False)
+
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+    assert cli.main(["status"]) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_db_and_sidecar_permissions_fixed_under_umask(tmp_path: Path) -> None:
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir(mode=0o777)
+    os.chmod(shared_dir, 0o777)
+    db_path = shared_dir / "index.db"
+
+    old_umask = os.umask(0o022)
+    first: sqlite3.Connection | None = None
+    second: sqlite3.Connection | None = None
+    try:
+        first = db.open_db(db_path)
+        assert first is not None
+        targets = [
+            db_path,
+            Path(f"{db_path}-wal"),
+            Path(f"{db_path}-shm"),
+        ]
+        for target in targets:
+            assert target.exists()
+            assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+        # Loosen modes externally, then verify reopening tightens them again.
+        for target in targets:
+            os.chmod(target, 0o644)
+        second = db.open_db(db_path)
+        assert second is not None
+        for target in targets:
+            assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    finally:
+        if second is not None:
+            second.close()
+        if first is not None:
+            first.close()
+        os.umask(old_umask)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX permissions",
+)
+def test_unreachable_parent_dir_raises_index_access_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    locked_dir = tmp_path / "locked"
+    locked_dir.mkdir()
+    db_path = locked_dir / "index.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.close()
+
+    os.chmod(locked_dir, 0o000)
+    try:
+        with pytest.raises(db.IndexAccessError):
+            db.open_db(db_path, create=False)
+        with pytest.raises(db.IndexAccessError):
+            db.open_db(db_path, create=True)
+
+        monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+        assert cli.main(["status"]) == 1
+        payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+        assert payload["error"] == "index_access_error"
+    finally:
+        os.chmod(locked_dir, 0o755)

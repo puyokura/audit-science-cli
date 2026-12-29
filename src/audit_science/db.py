@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import re
 import sqlite3
+import stat
 import sys
 import time
 from collections.abc import Iterator
@@ -263,6 +265,12 @@ def _chmod_private(path: Path, mode: int = 0o600) -> None:
         os.chmod(path, mode)
 
 
+def _chmod_db_files(path: Path) -> None:
+    _chmod_private(path)
+    for suffix in ("-wal", "-shm"):
+        _chmod_private(Path(f"{path}{suffix}"))
+
+
 @contextmanager
 def _create_lock(path: Path) -> Iterator[None]:
     _ensure_parent_dir(path)
@@ -340,6 +348,78 @@ def _schema_problems(conn: sqlite3.Connection, tables: set[str]) -> list[str]:
         missing = sorted(required_columns - actual)
         if missing:
             problems.append(f"{table} missing columns: {', '.join(missing)}")
+    if "findings_fts" in tables:
+        try:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'findings_fts'"
+            ).fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise IndexSchemaError(f"Cannot inspect findings_fts definition: {exc}") from exc
+        sql_text = "" if row is None or row[0] is None else str(row[0])
+        if re.search(r"\bUSING\s+fts5\b", sql_text, re.IGNORECASE) is None:
+            problems.append("findings_fts is not an FTS5 virtual table")
+    return problems
+
+
+def _recover_singletons(conn: sqlite3.Connection) -> None:
+    if conn.execute("SELECT 1 FROM sync_state WHERE singleton = 1").fetchone() is None:
+        conn.execute("INSERT OR IGNORE INTO sync_state (singleton) VALUES (1)")
+        conn.execute(
+            "UPDATE sync_state SET "
+            "local_active_total = ("
+            "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NULL"
+            "), local_tombstoned_total = ("
+            "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NOT NULL"
+            ") WHERE singleton = 1"
+        )
+    conn.execute("INSERT OR IGNORE INTO rate_limit_state (singleton) VALUES (1)")
+
+
+def _integrity_problems(conn: sqlite3.Connection) -> list[str]:
+    problems: list[str] = []
+    try:
+        if conn.execute("SELECT 1 FROM sync_state WHERE singleton = 1").fetchone() is None:
+            problems.append("sync_state is missing its singleton=1 row")
+        if conn.execute("SELECT 1 FROM rate_limit_state WHERE singleton = 1").fetchone() is None:
+            problems.append("rate_limit_state is missing its singleton=1 row")
+
+        fk_violations = conn.execute("PRAGMA foreign_key_check").fetchmany(1)
+        if fk_violations:
+            problems.append("foreign key constraint violations detected")
+
+        state_row = conn.execute(
+            "SELECT local_active_total, local_tombstoned_total FROM sync_state WHERE singleton = 1"
+        ).fetchone()
+        if state_row is not None:
+            active_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NULL"
+                ).fetchone()[0]
+            )
+            tombstoned_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NOT NULL"
+                ).fetchone()[0]
+            )
+            if state_row[0] != active_count or state_row[1] != tombstoned_count:
+                problems.append("sync_state local counts do not match findings counts")
+
+            fts_count = int(conn.execute("SELECT COUNT(*) FROM findings_fts").fetchone()[0])
+            if fts_count != active_count:
+                problems.append("findings_fts row count does not match active findings")
+            missing_fts = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM findings f WHERE f.tombstoned_at IS NULL "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM findings_fts fts WHERE fts.rowid = f.id)"
+                ).fetchone()[0]
+            )
+            if missing_fts:
+                problems.append(f"{missing_fts} active findings lack matching FTS rows")
+    except sqlite3.OperationalError:
+        raise
+    except sqlite3.DatabaseError as exc:
+        raise IndexSchemaError(f"Cannot validate index integrity: {exc}") from exc
     return problems
 
 
@@ -362,7 +442,7 @@ def _initialize_new(path: Path) -> sqlite3.Connection:
     except Exception:
         conn.close()
         raise
-    _chmod_private(path)
+    _chmod_db_files(path)
     return conn
 
 
@@ -388,28 +468,50 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
     backed up, or modified. Missing, zero-byte, or uninitialized databases return
     ``None``; schema version or required-table mismatches raise dedicated errors.
     """
-    path = db_path if db_path is not None else config.get_db_path()
+    try:
+        path = db_path if db_path is not None else config.get_db_path()
+    except (OSError, RuntimeError) as exc:
+        raise IndexAccessError(f"Cannot resolve index database path: {exc}") from exc
+
+    try:
+        return _open_db(path, create=create)
+    except OSError as exc:
+        raise IndexAccessError(f"Cannot access index database {path}: {exc}") from exc
+
+
+def _open_db(path: Path, *, create: bool) -> sqlite3.Connection | None:
     if path.is_dir():
         raise IndexAccessError(f"Index path is a directory: {path}")
 
     if not create:
-        if not path.exists() or path.stat().st_size == 0:
-            return None
         try:
-            conn = _connect_readonly(path, immutable=False)
+            file_stat = path.stat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISDIR(file_stat.st_mode):
+            raise IndexAccessError(f"Index path is a directory: {path}")
+        if file_stat.st_size == 0:
+            return None
+        resolved_path = path.resolve()
+        try:
+            conn = _connect_readonly(resolved_path, immutable=False)
             try:
                 app_id, user_version, tables = _probe_metadata(conn, path)
             except Exception:
                 conn.close()
                 raise
         except sqlite3.OperationalError:
-            wal_path = Path(f"{path}-wal")
-            if wal_path.exists() and wal_path.stat().st_size > 0:
+            wal_path = Path(f"{resolved_path}-wal")
+            try:
+                wal_size = wal_path.stat().st_size
+            except FileNotFoundError:
+                wal_size = 0
+            if wal_size > 0:
                 raise IndexAccessError(
                     f"Cannot read index database {path} with uncheckpointed WAL in read-only mode"
                 ) from None
             try:
-                conn = _connect_readonly(path, immutable=True)
+                conn = _connect_readonly(resolved_path, immutable=True)
                 try:
                     app_id, user_version, tables = _probe_metadata(conn, path)
                 except Exception:
@@ -432,12 +534,19 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
             if user_version != config.SCHEMA_VERSION:
                 raise SchemaVersionError(user_version, config.SCHEMA_VERSION)
             problems = _schema_problems(conn, tables)
+            if not problems:
+                problems.extend(_integrity_problems(conn))
             if problems:
                 raise IndexSchemaError(
                     f"Index database at {path} has incompatible schema: {'; '.join(problems)}"
                 )
+        except sqlite3.OperationalError as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+            raise IndexAccessError(f"Cannot read index database {path}: {exc}") from exc
         except Exception:
-            conn.close()
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
             raise
         return conn
 
@@ -477,11 +586,16 @@ def open_db(db_path: Path | None = None, *, create: bool = True) -> sqlite3.Conn
             if user_version == config.SCHEMA_VERSION and not schema_problems:
                 try:
                     _apply_pragmas(probe)
+                    _recover_singletons(probe)
+                    integrity_problems = _integrity_problems(probe)
                 except sqlite3.OperationalError as exc:
                     raise IndexAccessError(f"Cannot access index database {path}: {exc}") from exc
-                _chmod_private(path)
-                keep_open = True
-                return probe
+                except IndexSchemaError:
+                    integrity_problems = ["uninspectable integrity"]
+                if not integrity_problems:
+                    _chmod_db_files(path)
+                    keep_open = True
+                    return probe
 
             # Flush uncheckpointed WAL frames into the main DB file before renaming it.
             try:
