@@ -3,15 +3,18 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from audit_science import __version__, cli, config, db
+from audit_science import output as output_mod
 from audit_science.sync import SyncStaleError
 
 
@@ -389,7 +392,164 @@ def test_broken_pipe_closed_pipe_subprocess_exits_quietly(tmp_path: Path) -> Non
     assert b"Exception ignored" not in stderr_bytes
 
 
-@pytest.mark.parametrize("value", [None, "", "   ", "relative/dir", "  relative/dir  "])
+@pytest.mark.parametrize("fail_on_flush", [False, True])
+def test_broken_pipe_stdout_recovers_for_subsequent_main_calls(
+    db_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fail_on_flush: bool,
+) -> None:
+    healthy_stdout = sys.stdout
+    broken = _BrokenPipeStdout(fail_on_flush=fail_on_flush)
+    monkeypatch.setattr(sys, "stdout", broken)
+    assert cli.main(["status"]) != 0
+    assert sys.stdout is not broken
+
+    monkeypatch.setattr(sys, "stdout", healthy_stdout)
+    assert cli.main(["status"]) == 0
+    first = _assert_single_json_line(capsys.readouterr().out)
+    assert first["ok"] is True
+
+    assert cli.main(["--version"]) == 0
+    second = _assert_single_json_line(capsys.readouterr().out)
+    assert second == {"ok": True, "version": __version__}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipe inheritance")
+def test_broken_pipe_real_fd1_does_not_leak_or_break_next_main(tmp_path: Path) -> None:
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ)
+    env["AUDIT_SCIENCE_DB_PATH"] = str(tmp_path / "index.db")
+    env["PYTHONPATH"] = (
+        src_dir + os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else src_dir
+    )
+    script = """
+import os, sys
+from audit_science import cli
+
+def open_fds():
+    if not os.path.isdir('/proc/self/fd'):
+        return None
+    return sorted(os.listdir('/proc/self/fd'))
+
+read_fd, write_fd = os.pipe()
+os.close(read_fd)
+before = open_fds()
+os.dup2(write_fd, 1)
+os.close(write_fd)
+first = cli.main(['status'])
+after_first = open_fds()
+r2, w2 = os.pipe()
+os.dup2(w2, 1)
+os.close(w2)
+second = cli.main(['status'])
+data = os.read(r2, 65536)
+os.close(r2)
+after_second = open_fds()
+assert first == 1, first
+assert second == 0, second
+assert b'"ok": true' in data, data
+if before is not None:
+    assert len(after_first) <= len(before), (before, after_first)
+    assert len(after_second) <= len(before), (before, after_second)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert result.stdout == ""
+
+
+class _FailingStderr:
+    """Stderr stub simulating a closed pipe or broken terminal."""
+
+    encoding = "cp932"
+
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def write(self, text: str) -> int:
+        raise self._exc
+
+    def flush(self) -> None:
+        raise self._exc
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [BrokenPipeError(32, "Broken pipe"), OSError(5, "I/O error"), ValueError("closed")],
+)
+def test_sync_progress_stderr_failures_do_not_abort_sync(
+    db_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc: Exception,
+) -> None:
+    def _fake_sync(*args: Any, progress: Any = None, **kwargs: Any) -> dict[str, Any]:
+        assert progress is not None
+        progress("Syncing page 1/1...")
+        return {"ok": True, "coverage": "public_list_snapshot_as_of"}
+
+    monkeypatch.setattr(cli, "sync_index", _fake_sync)
+    monkeypatch.setattr(sys, "stderr", _FailingStderr(exc))
+    assert cli.main(["sync-index"]) == 0
+    captured = capsys.readouterr()
+    assert _assert_single_json_line(captured.out)["ok"] is True
+    assert captured.err == ""
+
+
+def test_backup_notification_survives_cp932_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "索引-🎉.db"
+    conn = db.open_db(db_path, create=True)
+    assert conn is not None
+    conn.close()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA user_version = 99")
+        conn.commit()
+    finally:
+        conn.close()
+
+    raw = io.BytesIO()
+    cp932_stderr = io.TextIOWrapper(raw, encoding="cp932", errors="strict")
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+    monkeypatch.setattr(sys, "stderr", cp932_stderr)
+    monkeypatch.setattr(cli, "sync_index", lambda *a, **kw: {"ok": True})
+    assert cli.main(["sync-index"]) == 0
+    cp932_stderr.flush()
+    assert Path(f"{db_path}.bak").exists()
+    assert b"Backed up database" in raw.getvalue()
+    assert capsys.readouterr().out
+
+
+def test_safe_stderr_write_handles_cp932_unencodable_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp932", errors="strict")
+    monkeypatch.setattr(sys, "stderr", stream)
+    output_mod.safe_stderr_write("Backup /tmp/索引-🎉.db\n")
+    assert raw.getvalue()
+
+
+def test_search_year_constants_match_config() -> None:
+    assert cli.MIN_SEARCH_YEAR == config.MIN_VALID_YEAR
+    assert cli.MAX_SEARCH_YEAR == config.MAX_VALID_YEAR
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "", "   ", "relative/dir", "  relative/dir  ", "~", "~/share"],
+)
 def test_xdg_data_home_invalid_falls_back_to_default(
     monkeypatch: pytest.MonkeyPatch,
     value: str | None,
@@ -547,6 +707,12 @@ def test_ascii_stdout_encoding_still_emits_valid_json(
             "UPDATE papers SET title = ? WHERE doi_normalized = ?",
             ("日本語タイトル", "10.1038/s41586-020-00001"),
         )
+        conn.execute(
+            "UPDATE findings_fts SET paper_title = ? WHERE finding_id IN "
+            "(SELECT f.id FROM findings f WHERE f.paper_key IN "
+            "(SELECT paper_key FROM papers WHERE doi_normalized = ?))",
+            ("日本語タイトル", "10.1038/s41586-020-00001"),
+        )
     finally:
         conn.close()
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
@@ -608,6 +774,41 @@ def test_db_path_errors_return_index_access_error(
     assert cli.main(["status"]) == 1
     payload = _assert_single_json_line(capsys.readouterr().out)
     assert payload["error"] == "index_access_error"
+
+    fake_environ = dict(os.environ)
+    fake_environ["AUDIT_SCIENCE_DB_PATH"] = str(tmp_path / "index.db") + "\x00"
+    monkeypatch.setattr("os.environ", fake_environ)
+    for argv in (["status"], ["sync-index"]):
+        assert cli.main(argv) == 1
+        payload = _assert_single_json_line(capsys.readouterr().out)
+        assert payload["error"] == "index_access_error"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["2026-12-29", "2026-W01-1", "20261229", "2026-12", "2026-W01", "not-a-date"],
+)
+def test_parse_utc_iso_rejects_date_only_and_week_formats(value: str) -> None:
+    with pytest.raises(ValueError):
+        config.parse_utc_iso(value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_hour"),
+    [
+        ("2026-12-29T12:34:56Z", 12),
+        ("2026-12-29T12:34:56+09:00", 3),
+        ("2026-12-29T12:34:56.123456Z", 12),
+        ("2026-12-29 12:34:56+00:00", 12),
+    ],
+)
+def test_parse_utc_iso_accepts_datetime_values(
+    value: str,
+    expected_hour: int,
+) -> None:
+    parsed = config.parse_utc_iso(value)
+    assert parsed.tzinfo is not None
+    assert parsed.astimezone(UTC).hour == expected_hour
 
 
 def test_sync_stale_error_is_mapped_to_sync_stale(

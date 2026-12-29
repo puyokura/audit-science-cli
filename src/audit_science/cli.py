@@ -9,9 +9,9 @@ import math
 import os
 import sys
 from collections.abc import Sequence
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TextIO
 
-from . import __version__, config, db
+from . import __version__, config, db, output
 from .checker import IndexNotReadyError, check_identifiers, freshness_fields
 from .db import IndexAccessError, IndexSchemaError, SchemaVersionError
 from .details import get_finding_detail
@@ -39,8 +39,8 @@ from .sync import SyncCountDropError, SyncIncompleteError, SyncStaleError, sync_
 
 MIN_FINDING_ID = 1
 MAX_FINDING_ID = 2**63 - 1
-MIN_SEARCH_YEAR = 1800
-MAX_SEARCH_YEAR = 2200
+MIN_SEARCH_YEAR = config.MIN_VALID_YEAR
+MAX_SEARCH_YEAR = config.MAX_VALID_YEAR
 MAX_ERROR_TEXT_CHARS = 500
 
 
@@ -171,7 +171,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             conn,
             client=client,
             force=bool(args.force),
-            progress=lambda message: print(message, file=sys.stderr),
+            progress=lambda message: output.safe_stderr_write(f"{message}\n"),
         )
     finally:
         conn.close()
@@ -479,20 +479,36 @@ def _handle_exception(exc: Exception) -> int:
     return 1
 
 
+_SavedStdout = tuple[TextIO, TextIO]
+_saved_broken_stdout: _SavedStdout | None = None
+
+
+def _restore_broken_stdout() -> None:
+    global _saved_broken_stdout
+    saved = _saved_broken_stdout
+    if saved is None:
+        return
+    _saved_broken_stdout = None
+    original_stream, devnull = saved
+    if sys.stdout is devnull and not getattr(original_stream, "closed", False):
+        with contextlib.suppress(OSError, ValueError):
+            original_stream.flush()
+        sys.stdout = original_stream
+    with contextlib.suppress(OSError, ValueError):
+        devnull.close()
+
+
 def _silence_broken_stdout() -> None:
+    global _saved_broken_stdout
+    _restore_broken_stdout()
     try:
-        # Kept open deliberately so sys.stdout writes discard output during exit.
+        # Kept open until the next main() call so exit-time flushes discard output.
         devnull = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
     except OSError:
         return
-    try:
-        stdout_fd = sys.stdout.fileno()
-    except (AttributeError, OSError, ValueError):
-        stdout_fd = -1
-    if stdout_fd >= 0:
-        with contextlib.suppress(OSError):
-            os.dup2(devnull.fileno(), stdout_fd)
+    original_stream = sys.stdout
     sys.stdout = devnull
+    _saved_broken_stdout = (original_stream, devnull)
 
 
 def _run_main(argv: Sequence[str] | None = None) -> int:
@@ -533,6 +549,7 @@ def _run_main(argv: Sequence[str] | None = None) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _restore_broken_stdout()
     try:
         return _run_main(argv)
     except BrokenPipeError:
