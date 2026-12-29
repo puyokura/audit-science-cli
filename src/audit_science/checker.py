@@ -147,31 +147,35 @@ def check_identifiers(
         ).fetchall()
 
         if rows:
-            paper = _paper_dict(rows[0])
-            findings = [_finding_dict(row) for row in rows]
-            if stale_index:
-                entry = {
-                    "identifier": item.normalized,
-                    "identifier_type": item.identifier_type,
-                    "status": "stale_finding_unverified",
-                    "locations": locations,
-                    "paper": paper,
-                    "findings": findings,
-                    "note": STALE_FINDING_NOTE,
-                }
-                attention.append(entry)
-                results.append(entry)
-            else:
-                entry = {
-                    "identifier": item.normalized,
-                    "identifier_type": item.identifier_type,
-                    "status": "finding_present",
-                    "locations": locations,
-                    "paper": paper,
-                    "findings": findings,
-                }
-                hits.append(entry)
-                results.append(entry)
+            groups: dict[str, list[tuple[Any, ...]]] = {}
+            for row in rows:
+                groups.setdefault(str(row[8]), []).append(row)
+            for group_rows in groups.values():
+                paper = _paper_dict(group_rows[0])
+                findings = [_finding_dict(row) for row in group_rows]
+                if stale_index:
+                    entry = {
+                        "identifier": item.normalized,
+                        "identifier_type": item.identifier_type,
+                        "status": "stale_finding_unverified",
+                        "locations": locations,
+                        "paper": paper,
+                        "findings": findings,
+                        "note": STALE_FINDING_NOTE,
+                    }
+                    attention.append(entry)
+                    results.append(entry)
+                else:
+                    entry = {
+                        "identifier": item.normalized,
+                        "identifier_type": item.identifier_type,
+                        "status": "finding_present",
+                        "locations": locations,
+                        "paper": paper,
+                        "findings": findings,
+                    }
+                    hits.append(entry)
+                    results.append(entry)
             continue
 
         tombstoned_row = conn.execute(

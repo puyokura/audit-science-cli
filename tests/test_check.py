@@ -283,3 +283,68 @@ def test_check_duplicate_invalid_identifiers_are_not_collapsed(
         "no_public_finding_count": 0,
     }
     assert len(payload["attention"]) == 2
+
+
+def test_check_preserves_metadata_for_multiple_papers_sharing_doi(
+    synced_index: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    conn = db.open_db(synced_index)
+    assert conn is not None
+    try:
+        conn.execute(
+            "INSERT INTO papers (paper_key, pmcid, doi_normalized, title, journal, field, "
+            "year, citations, has_correction, has_expression_of_concern, is_retracted, "
+            "pubpeer_url, fetched_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "PMC9999999",
+                "PMC9999999",
+                "10.1038/s41586-020-00001",
+                "Second Version",
+                "Journal",
+                "oncology",
+                2020,
+                1,
+                0,
+                0,
+                1,
+                "https://pubpeer.com/publications/SECOND",
+                "2026-01-01T00:00:00.000000Z",
+                "2026-01-01T00:00:00.000000Z",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO findings (id, paper_key, pmcid, doi_normalized, title, summary, "
+            "issue_type, severity, conclusion_impact, impact_grade, impact_score, "
+            "finding_url, created_at, fetched_at, tombstoned_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            (
+                9999,
+                "PMC9999999",
+                "PMC9999999",
+                "10.1038/s41586-020-00001",
+                "Second finding",
+                "Second paper finding",
+                "data_duplication",
+                "high",
+                "minor",
+                "C",
+                20.0,
+                "https://audit.science/finding/9999",
+                None,
+                "2026-01-01T00:00:00.000000Z",
+            ),
+        )
+    finally:
+        conn.close()
+
+    exit_code, payload, _ = _run_check(capsys, "--doi", "10.1038/s41586-020-00001")
+    assert exit_code == 0
+    assert len(payload["hits"]) == 2
+    pmcids = {hit["paper"]["pmcid"] for hit in payload["hits"]}
+    assert pmcids == {"PMC1234567", "PMC9999999"}
+    second = next(hit for hit in payload["hits"] if hit["paper"]["pmcid"] == "PMC9999999")
+    assert second["paper"]["is_retracted"] is True
+    assert second["paper"]["pubpeer_url"] == "https://pubpeer.com/publications/SECOND"
+    assert second["findings"][0]["id"] == 9999
