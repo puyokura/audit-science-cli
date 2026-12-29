@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from audit_science import __version__, cli, config, db
+from audit_science.sync import SyncStaleError
 
 
 def _assert_single_json_line(text: str) -> dict[str, Any]:
@@ -59,16 +60,15 @@ def test_stream_separation_and_exit_codes(
 
     audit_server.add_route("/rpc/stats.overview", fixture_json("stats_overview.json"))
     audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page1.json"))
-    audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page2.json"))
     assert cli.main(["sync-index"]) == 0
     captured = capsys.readouterr()
     sync_payload = _assert_single_json_line(captured.out)
     assert sync_payload["ok"] is True
     assert sync_payload["coverage"] == "public_list_snapshot_as_of"
-    assert "Syncing page 1/2..." in captured.err
-    assert "Syncing page 2/2..." in captured.err
+    assert "Syncing page 1/1..." in captured.err
+    assert "Syncing page 2/" not in captured.err
     assert "Syncing" not in captured.out
-    assert len(audit_server.requests) == 3
+    assert len(audit_server.requests) == 2
 
     assert cli.main(["status"]) == 0
     captured = capsys.readouterr()
@@ -83,7 +83,7 @@ def test_stream_separation_and_exit_codes(
     assert synced_status["scope_note"] == config.SCOPE_NOTE
     assert isinstance(synced_status["index_age_hours"], float)
     assert captured.err == ""
-    assert len(audit_server.requests) == 3
+    assert len(audit_server.requests) == 2
 
     assert cli.main(["search", "COVID-19"]) == 0
     captured = capsys.readouterr()
@@ -492,3 +492,124 @@ def test_invalid_base_url_cli_returns_invalid_base_url(
     assert payload["ok"] is False
     assert payload["error"] == "invalid_base_url"
     assert captured.err == ""
+
+
+@pytest.mark.parametrize("query", ["\x00", " \x00 "])
+def test_search_nul_only_query_returns_invalid_arguments(
+    synced_index: Path,
+    audit_server: Any,
+    capsys: pytest.CaptureFixture[str],
+    query: str,
+) -> None:
+    before = len(audit_server.requests)
+    assert cli.main(["search", query]) == 2
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["ok"] is False
+    assert payload["error"] == "invalid_arguments"
+    assert captured.err == ""
+    assert len(audit_server.requests) == before
+
+
+def test_ascii_stdout_encoding_still_emits_valid_json(
+    synced_index: Path,
+) -> None:
+    conn = db.open_db(synced_index)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE papers SET title = ? WHERE doi_normalized = ?",
+            ("日本語タイトル", "10.1038/s41586-020-00001"),
+        )
+    finally:
+        conn.close()
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ)
+    env["AUDIT_SCIENCE_DB_PATH"] = str(synced_index)
+    env["PYTHONIOENCODING"] = "ascii"
+    env["PYTHONPATH"] = (
+        src_dir + os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else src_dir
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "audit_science.cli",
+            "check",
+            "--doi",
+            "10.1038/s41586-020-00001",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = _assert_single_json_line(result.stdout)
+    assert payload["hits"][0]["paper"]["title"] == "日本語タイトル"
+    assert result.stderr == ""
+
+
+def test_huge_integer_argument_error_is_bounded(
+    db_env: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    huge = "9" * 20_000
+    assert cli.main(["get", huge]) == 2
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["error"] == "invalid_arguments"
+    assert len(payload["message"]) <= cli.MAX_ERROR_TEXT_CHARS
+    assert len(captured.out) < 2_000
+
+
+def test_db_path_errors_return_index_access_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parent_file = tmp_path / "not-a-directory"
+    parent_file.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(parent_file / "index.db"))
+    assert cli.main(["status"]) == 1
+    payload = _assert_single_json_line(capsys.readouterr().out)
+    assert payload["error"] == "index_access_error"
+
+    monkeypatch.setenv(
+        "AUDIT_SCIENCE_DB_PATH",
+        "~audit-science-no-such-user-12345/index.db",
+    )
+    assert cli.main(["status"]) == 1
+    payload = _assert_single_json_line(capsys.readouterr().out)
+    assert payload["error"] == "index_access_error"
+
+
+def test_sync_stale_error_is_mapped_to_sync_stale(
+    db_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def _raise_stale(*args: Any, **kwargs: Any) -> Any:
+        raise SyncStaleError(
+            "2026-12-29T00:00:01.000000Z",
+            "2026-12-29T00:00:00.000000Z",
+        )
+
+    monkeypatch.setattr(cli, "sync_index", _raise_stale)
+    assert cli.main(["sync-index"]) == 1
+    payload = _assert_single_json_line(capsys.readouterr().out)
+    assert payload["error"] == "sync_stale"
+
+
+def test_base_url_credentials_are_not_echoed_by_cli(
+    db_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", "https://user:supersecret@example.com")
+    assert cli.main(["sync-index"]) == 1
+    captured = capsys.readouterr()
+    payload = _assert_single_json_line(captured.out)
+    assert payload["error"] == "invalid_base_url"
+    assert "supersecret" not in captured.out
+    assert "supersecret" not in captured.err

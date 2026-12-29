@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 
 from audit_science import cli, config, db
+from audit_science.checker import check_identifiers
+from audit_science.models import IdentifierInput
 
 
 def _run_check(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, Any], str]:
@@ -336,6 +338,25 @@ def test_check_preserves_metadata_for_multiple_papers_sharing_doi(
                 "2026-01-01T00:00:00.000000Z",
             ),
         )
+        conn.execute(
+            "INSERT INTO findings_fts "
+            "(rowid, finding_id, paper_title, finding_title, summary, journal, field) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                9999,
+                "9999",
+                "Second Version",
+                "Second finding",
+                "Second paper finding",
+                "Journal",
+                "oncology",
+            ),
+        )
+        conn.execute(
+            "UPDATE sync_state SET local_active_total = ("
+            "SELECT COUNT(*) FROM findings WHERE tombstoned_at IS NULL"
+            ") WHERE singleton = 1"
+        )
     finally:
         conn.close()
 
@@ -348,3 +369,76 @@ def test_check_preserves_metadata_for_multiple_papers_sharing_doi(
     assert second["paper"]["is_retracted"] is True
     assert second["paper"]["pubpeer_url"] == "https://pubpeer.com/publications/SECOND"
     assert second["findings"][0]["id"] == 9999
+    assert payload["summary"]["total_checked"] == 1
+    assert payload["summary"]["hits_count"] == 2
+
+
+def test_check_caps_locations_per_identifier_and_marks_truncation(
+    synced_index: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    refs = tmp_path / "many_refs.md"
+    refs.write_text("10.1038/s41586-020-00001\n" * 150, encoding="utf-8")
+    exit_code, payload, stderr = _run_check(capsys, "--file", str(refs), "--verbose")
+    assert exit_code == 0
+    assert stderr == ""
+    assert payload["truncated"] is True
+    assert payload["locations_truncated"] is True
+    assert payload["identifiers_truncated"] is False
+    assert len(payload["hits"]) == 1
+    hit = payload["hits"][0]
+    assert len(hit["locations"]) == config.MAX_LOCATIONS_PER_IDENTIFIER
+    assert hit["locations_truncated"] is True
+    assert payload["results"][0]["locations"] == hit["locations"]
+    assert len(json.dumps(payload, ensure_ascii=False)) < 100_000
+
+
+def test_check_caps_locations_when_merging_files(
+    synced_index: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    first = tmp_path / "first.md"
+    second = tmp_path / "second.md"
+    first.write_text("10.1038/s41586-020-00001\n" * 60, encoding="utf-8")
+    second.write_text("10.1038/s41586-020-00001\n" * 60, encoding="utf-8")
+    exit_code, payload, _ = _run_check(
+        capsys,
+        "--file",
+        str(first),
+        "--file",
+        str(second),
+    )
+    assert exit_code == 0
+    hit = payload["hits"][0]
+    assert len(hit["locations"]) == config.MAX_LOCATIONS_PER_IDENTIFIER
+    assert hit["locations_truncated"] is True
+    assert payload["locations_truncated"] is True
+    assert payload["summary"]["total_checked"] == 1
+
+
+def test_check_caps_total_identifiers(
+    synced_index: Path,
+) -> None:
+    conn = db.open_db(synced_index, create=False)
+    assert conn is not None
+    try:
+        total = config.MAX_CHECK_IDENTIFIERS + 7
+        inputs = [
+            IdentifierInput(
+                identifier_type="doi",
+                raw=f"10.1000/no-match-{index}",
+                normalized=f"10.1000/no-match-{index}",
+                locations=[],
+            )
+            for index in range(total)
+        ]
+        payload = check_identifiers(conn, inputs)
+    finally:
+        conn.close()
+    assert payload["truncated"] is True
+    assert payload["identifiers_truncated"] is True
+    assert payload["locations_truncated"] is False
+    assert payload["summary"]["total_checked"] == config.MAX_CHECK_IDENTIFIERS
+    assert payload["summary"]["no_public_finding_count"] == config.MAX_CHECK_IDENTIFIERS

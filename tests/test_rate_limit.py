@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -22,6 +23,7 @@ from audit_science import config, db
 from audit_science.rate_limit import (
     RateLimitedError,
     _acquire_os_lock,
+    _resolve_lock_path,
     http_request_lock,
     record_circuit_open,
     reserve_slot,
@@ -376,6 +378,50 @@ def test_http_lock_path_and_permissions(tmp_path: Path) -> None:
     assert lock_path.exists()
     assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
     assert not (tmp_path / "index.db.lock").exists()
+
+
+def test_http_request_lock_does_not_switch_to_temp_fallback(tmp_path: Path) -> None:
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        (tmp_path / "index.db.http.lock").mkdir()
+        with pytest.raises(db.IndexAccessError):
+            with http_request_lock(conn):
+                pytest.fail("lock body must not run when lock file cannot be opened")
+    finally:
+        conn.close()
+
+
+def test_in_memory_http_lock_path_is_deterministic_user_temp_lock() -> None:
+    conn = sqlite3.connect(":memory:")
+    try:
+        first = _resolve_lock_path(conn)
+        second = _resolve_lock_path(conn)
+    finally:
+        conn.close()
+    assert first == second
+    assert first.parent == Path(tempfile.gettempdir())
+    assert first.name.startswith("audit-science-http-")
+    assert first.name.endswith(".lock")
+
+
+def test_record_circuit_open_recovers_missing_singleton_row(tmp_path: Path) -> None:
+    conn = db.open_db(tmp_path / "index.db")
+    assert conn is not None
+    try:
+        conn.execute("DELETE FROM rate_limit_state WHERE singleton = 1")
+        conn.commit()
+        record_circuit_open(conn, 60.0)
+        row = conn.execute(
+            "SELECT last_status_code, circuit_open_until FROM rate_limit_state WHERE singleton = 1"
+        ).fetchone()
+        assert row is not None
+        assert int(row[0]) == 429
+        assert float(row[1]) > time.time()
+        with pytest.raises(RateLimitedError):
+            reserve_slot(conn)
+    finally:
+        conn.close()
 
 
 class _Win32LockError(OSError):

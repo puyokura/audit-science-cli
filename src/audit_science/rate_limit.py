@@ -14,6 +14,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import config
+from .db import IndexAccessError
 
 MAX_RESERVE_WAIT_SEC = 60.0
 OS_LOCK_TIMEOUT_SEC = 60.0
@@ -47,17 +48,9 @@ def _resolve_lock_path(conn: sqlite3.Connection) -> Path:
     except sqlite3.Error:
         db_file = ""
 
-    candidates: list[Path] = []
     if db_file:
-        candidates.append(Path(f"{db_file}.http.lock"))
-    candidates.append(Path(tempfile.gettempdir()) / f"audit-science-http-{_user_tag()}.lock")
-    for path in candidates:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            return path
-        except OSError:
-            continue
-    return candidates[-1]
+        return Path(f"{Path(db_file).resolve()}.http.lock")
+    return Path(tempfile.gettempdir()) / f"audit-science-http-{_user_tag()}.lock"
 
 
 def _user_tag() -> str:
@@ -112,12 +105,11 @@ def _release_os_lock(fd: int) -> None:
 @contextmanager
 def http_request_lock(conn: sqlite3.Connection) -> Iterator[None]:
     """Hold an exclusive cross-process lock covering an entire HTTP request."""
-    lock_path = _resolve_lock_path(conn)
     try:
+        lock_path = _resolve_lock_path(conn)
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError:
-        fallback = Path(tempfile.gettempdir()) / f"audit-science-http-{_user_tag()}.lock"
-        fd = os.open(str(fallback), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise IndexAccessError(f"Failed to open HTTP request lock: {exc}") from exc
     try:
         fchmod = getattr(os, "fchmod", None)
         if fchmod is not None:
@@ -205,6 +197,7 @@ def record_circuit_open(
     until = min(now + delay, now + config.MAX_RETRY_AFTER_SEC)
     conn.execute("BEGIN IMMEDIATE")
     try:
+        conn.execute("INSERT OR IGNORE INTO rate_limit_state (singleton) VALUES (1)")
         conn.execute(
             "UPDATE rate_limit_state SET circuit_open_until = ?, last_status_code = 429, "
             "updated_at = ? WHERE singleton = 1",

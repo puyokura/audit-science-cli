@@ -35,12 +35,13 @@ from .rpc import (
     SchemaChangedError,
 )
 from .searcher import VALID_SEVERITIES, search_findings
-from .sync import SyncCountDropError, SyncIncompleteError, sync_index
+from .sync import SyncCountDropError, SyncIncompleteError, SyncStaleError, sync_index
 
 MIN_FINDING_ID = 1
 MAX_FINDING_ID = 2**63 - 1
 MIN_SEARCH_YEAR = 1800
 MAX_SEARCH_YEAR = 2200
+MAX_ERROR_TEXT_CHARS = 500
 
 
 class CliUsageError(Exception):
@@ -55,7 +56,19 @@ class JsonArgumentParser(argparse.ArgumentParser):
 
 
 def _emit(payload: dict[str, Any]) -> None:
-    print(json.dumps(payload, ensure_ascii=False, allow_nan=False), flush=True)
+    text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        text = json.dumps(payload, ensure_ascii=True, allow_nan=False)
+    print(text, flush=True)
+
+
+def _clip_error_text(value: str) -> str:
+    if len(value) <= MAX_ERROR_TEXT_CHARS:
+        return value
+    return value[: MAX_ERROR_TEXT_CHARS - 3] + "..."
 
 
 def _error_payload(
@@ -68,8 +81,8 @@ def _error_payload(
     return {
         "ok": False,
         "error": error,
-        "message": message,
-        "hint": hint,
+        "message": _clip_error_text(message),
+        "hint": _clip_error_text(hint) if hint is not None else None,
         "details": details if details is not None else {},
     }
 
@@ -215,7 +228,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
-    if args.query is not None and args.query.strip() == "":
+    if args.query is not None and args.query.replace("\x00", "").strip() == "":
         raise CliUsageError("query must not be empty or whitespace-only")
     if (
         args.severity is not None
@@ -393,6 +406,13 @@ def _handle_exception(exc: Exception) -> int:
             str(exc),
             hint="Retry later or inspect the upstream response.",
             details=details,
+        )
+        return 1
+    if isinstance(exc, SyncStaleError):
+        _emit_error(
+            "sync_stale",
+            str(exc),
+            hint="Run 'audit-science sync-index' again to rebuild the local index.",
         )
         return 1
     if isinstance(exc, InvalidBaseUrlError):

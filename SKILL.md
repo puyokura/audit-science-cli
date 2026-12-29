@@ -20,7 +20,7 @@ description: audit.science の公開監査レコードをローカル索引で�
    audit-science check --file <path>
    ```
 
-2. `hits` と `attention` の内容を、要約・重大度・ステータス・`finding_url` とともに中立に報告する。引用の中止や書き直しを強制せず、利用者の判断に委ねる。
+2. `hits` と `attention` の内容を、要約・重大度・ステータス・`finding_url` とともに中立に報告する。引用の中止や書き直しを強制せず、利用者の判断に委ねる。`truncated: true` の場合は locations や識別子が切り捨てられたことも伝える。
 3. `summary` の件数と、`freshness` / `stale_index` / `scope_note` を合わせて伝える。
 
 ## 同期の制限

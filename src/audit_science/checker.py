@@ -41,28 +41,41 @@ def _merge_inputs(inputs: list[IdentifierInput]) -> list[IdentifierInput]:
     by_key: dict[tuple[str, str], IdentifierInput] = {}
     for item in inputs:
         if item.normalized is None:
+            capped = item.locations[: config.MAX_LOCATIONS_PER_IDENTIFIER]
             merged.append(
                 IdentifierInput(
                     identifier_type=item.identifier_type,
                     raw=item.raw,
                     normalized=None,
-                    locations=list(item.locations),
+                    locations=list(capped),
+                    locations_truncated=(
+                        item.locations_truncated or len(item.locations) > len(capped)
+                    ),
                 )
             )
             continue
         key = (item.identifier_type, item.normalized)
         existing = by_key.get(key)
         if existing is None:
+            capped = item.locations[: config.MAX_LOCATIONS_PER_IDENTIFIER]
             entry = IdentifierInput(
                 identifier_type=item.identifier_type,
                 raw=item.raw,
                 normalized=item.normalized,
-                locations=list(item.locations),
+                locations=list(capped),
+                locations_truncated=(item.locations_truncated or len(item.locations) > len(capped)),
             )
             by_key[key] = entry
             merged.append(entry)
         else:
-            existing.locations.extend(item.locations)
+            remaining = config.MAX_LOCATIONS_PER_IDENTIFIER - len(existing.locations)
+            if len(item.locations) > remaining:
+                existing.locations.extend(item.locations[: max(0, remaining)])
+                existing.locations_truncated = True
+            else:
+                existing.locations.extend(item.locations)
+            if item.locations_truncated:
+                existing.locations_truncated = True
     return merged
 
 
@@ -105,7 +118,10 @@ def check_identifiers(
     if not db.is_index_ready(state):
         raise IndexNotReadyError("Local index has not been synced yet.")
 
-    merged = _merge_inputs(inputs)
+    merged_all = _merge_inputs(inputs)
+    identifiers_truncated = len(merged_all) > config.MAX_CHECK_IDENTIFIERS
+    merged = merged_all[: config.MAX_CHECK_IDENTIFIERS]
+    locations_truncated = any(item.locations_truncated for item in merged)
     hits: list[dict[str, Any]] = []
     attention: list[dict[str, Any]] = []
     results: list[dict[str, Any]] = []
@@ -123,6 +139,8 @@ def check_identifiers(
                 "note": note,
                 "locations": locations,
             }
+            if item.locations_truncated:
+                entry["locations_truncated"] = True
             attention.append(entry)
             results.append(entry)
             continue
@@ -175,6 +193,8 @@ def check_identifiers(
                         "findings": findings,
                         "note": STALE_FINDING_NOTE,
                     }
+                    if item.locations_truncated:
+                        entry["locations_truncated"] = True
                     attention.append(entry)
                     results.append(entry)
                 else:
@@ -186,6 +206,8 @@ def check_identifiers(
                         "paper": paper,
                         "findings": findings,
                     }
+                    if item.locations_truncated:
+                        entry["locations_truncated"] = True
                     hits.append(entry)
                     results.append(entry)
             continue
@@ -217,25 +239,31 @@ def check_identifiers(
                 "note": HAD_PREVIOUS_NOTE,
                 "locations": locations,
             }
+            if item.locations_truncated:
+                entry["locations_truncated"] = True
             attention.append(entry)
             results.append(entry)
             continue
 
         no_public_finding_count += 1
-        results.append(
-            {
-                "identifier": item.normalized,
-                "identifier_type": item.identifier_type,
-                "status": "no_public_finding_as_of",
-                "locations": locations,
-            }
-        )
+        no_public_entry: dict[str, Any] = {
+            "identifier": item.normalized,
+            "identifier_type": item.identifier_type,
+            "status": "no_public_finding_as_of",
+            "locations": locations,
+        }
+        if item.locations_truncated:
+            no_public_entry["locations_truncated"] = True
+        results.append(no_public_entry)
 
     payload: dict[str, Any] = {
         "ok": True,
         **fields,
         "untrusted_external_data": True,
         "safety_note": config.SAFETY_NOTE,
+        "truncated": identifiers_truncated or locations_truncated,
+        "identifiers_truncated": identifiers_truncated,
+        "locations_truncated": locations_truncated,
         "summary": {
             "total_checked": len(merged),
             "hits_count": len(hits),
