@@ -6,6 +6,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -499,6 +500,16 @@ def test_normalize_doi_percent_encoding_canonical_and_idempotent() -> None:
         "10.1000/foo%3fother",
         "10.1000/foo",
     }
+    raw_sici = "10.1002/(SICI)1097-4636(19991215)47:4<552::AID-JBM12>3.0.CO;2-4"
+    encoded_sici = (
+        "https://doi.org/10.1002/%28SICI%291097-4636%2819991215%2947:4"
+        "%3C552::AID-JBM12%3E3.0.CO;2-4"
+    )
+    assert normalize_doi(encoded_sici) == normalize_doi(raw_sici)
+    assert normalize_doi(encoded_sici) == raw_sici.lower()
+    assert normalize_doi(normalize_doi(encoded_sici) or "") == normalize_doi(encoded_sici)
+    assert normalize_doi("10.1000/foo%29") == "10.1000/foo%29"
+    assert normalize_doi("10.1000/foo%3E") == "10.1000/foo%3e"
 
 
 def test_normalize_doi_percent_rejects_control_space_and_keeps_raw_percent() -> None:
@@ -517,6 +528,103 @@ def test_normalize_doi_percent_rejects_control_space_and_keeps_raw_percent() -> 
         assert normalize_doi(bad) is None, bad
         assert extract_identifiers(bad, "x") == [], bad
     assert normalize_doi("10.1000/abc%2520def") == "10.1000/abc%2520def"
+
+
+def test_normalize_doi_encoded_sici_matches_raw_direct_and_extract() -> None:
+    raw = "10.1002/(SICI)1097-4636(19991215)47:4<552::AID-JBM12>3.0.CO;2-4"
+    expected = raw.lower()
+    variants = [
+        "https://doi.org/10.1002/%28SICI%291097-4636%2819991215%2947:4"
+        "%3C552::AID-JBM12%3E3.0.CO;2-4",
+        "10.1002/%28SICI%291097-4636%2819991215%2947:4%3c552::aid-jbm12%3E3.0.CO;2-4",
+        "doi:10.1002%2F%28SICI%291097-4636%2819991215%2947:4%3C552::AID-JBM12%3e3.0.CO;2-4",
+    ]
+    for variant in variants:
+        got = normalize_doi(variant)
+        assert got == expected
+        assert got is not None and normalize_doi(got) == got
+
+    extracted = extract_identifiers(" ".join([raw, *variants]), "sici.txt")
+    assert [item.normalized for item in extracted] == [expected]
+    assert len(extracted[0].locations) == len(variants) + 1
+    assert extracted[0].locations[0]["raw"] == raw
+    assert all(";2-4" in location["raw"] for location in extracted[0].locations)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("10.1000/a%28b%28c%29d%29e", "10.1000/a(b(c)d)e"),
+        ("10.1000/a%28b(c%29d)e", "10.1000/a(b(c)d)e"),
+        ("10.1000/a(b%28c)d%29", "10.1000/a(b(c)d)"),
+        ("10.1000/a%28)", "10.1000/a()"),
+        ("10.1000/a%3C>", "10.1000/a<>"),
+        ("10.1000/a(%29", "10.1000/a()"),
+        ("10.1000/a<%3E", "10.1000/a<>"),
+        ("10.1000/a%28x%29.", "10.1000/a(x)"),
+        ("10.1000/a%3C1::b%3E3.0.CO;2-4", "10.1000/a<1::b>3.0.co;2-4"),
+    ],
+)
+def test_normalize_doi_bracket_escape_nesting_and_raw_mixing(value: str, expected: str) -> None:
+    got = normalize_doi(value)
+    assert got == expected
+    assert got is not None and normalize_doi(got) == got
+    assert [item.normalized for item in extract_identifiers(value, "x")] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("10.1000/foo%29", "10.1000/foo%29"),
+        ("10.1000/foo%3E", "10.1000/foo%3e"),
+        ("10.1000/foo%28bar%29%29", "10.1000/foo(bar)%29"),
+        ("10.1000/foo%3Fbar%28baz%29", "10.1000/foo%3fbar(baz)"),
+        ("10.1000/foo%23bar%28baz%29", "10.1000/foo%23bar(baz)"),
+        ("10.1000/foo%5D%28baz%29", "10.1000/foo%5d(baz)"),
+        ("10.1000/foo%2E%2E%28baz%29", "10.1000/foo%2e%2e(baz)"),
+        ("10.1000/foo%252F%28baz%29", "10.1000/foo%252f(baz)"),
+        ("10.1000/a%2Fb%28c%29", "10.1000/a/b(c)"),
+        ("10.1000/100%pure%28x%29", "10.1000/100%pure(x)"),
+    ],
+)
+def test_normalize_doi_unmatched_bracket_escapes_stay_non_colliding(
+    value: str, expected: str
+) -> None:
+    got = normalize_doi(value)
+    assert got == expected
+    assert got is not None and normalize_doi(got) == got
+    assert got != "10.1000/foo"
+    assert [item.normalized for item in extract_identifiers(value, "x")] == [expected]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "10.1000/foo%28",
+        "10.1000/foo%3C",
+        "10.1000/foo%3c",
+        "10.1000/foo%28bar",
+        "10.1000/foo%3Cbar",
+        "10.1000/foo%28bar%3E",
+        "10.1000/foo%3Cbar%29",
+        "10.1000/a%28b%20c%29",
+        "10.1000/a%00%29",
+        "10.1000/a%28b%0ac%29",
+    ],
+)
+def test_normalize_doi_unclosed_or_unsafe_bracket_escapes_are_rejected(value: str) -> None:
+    assert normalize_doi(value) is None
+    assert extract_identifiers(value, "x") == []
+
+
+def test_normalize_doi_bracket_escape_exhaustive_idempotency() -> None:
+    tokens = ("a", "(", ")", "%28", "%29", "%3C", "%3E")
+    for size in (1, 2, 3):
+        for combo in product(tokens, repeat=size):
+            value = "10.1000/" + "".join(combo)
+            got = normalize_doi(value)
+            if got is not None:
+                assert normalize_doi(got) == got, value
 
 
 @pytest.mark.parametrize(

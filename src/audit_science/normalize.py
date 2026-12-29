@@ -165,6 +165,38 @@ def _unquote_doi_candidate(candidate: str) -> str:
     return "".join(parts)
 
 
+def _decode_balanced_bracket_escapes(candidate: str) -> str:
+    """Decode percent-encoded ()/<> that pair with an escaped or literal opener/closer."""
+    out: list[str] = []
+    stack: list[str] = []
+    index = 0
+    escapes = {"%28": "(", "%29": ")", "%3c": "<", "%3e": ">"}
+    while index < len(candidate):
+        piece = candidate[index : index + 3].lower()
+        decoded = escapes.get(piece)
+        if decoded is not None:
+            if decoded in "(<":
+                out.append(decoded)
+                stack.append(decoded)
+            else:
+                opener = "(" if decoded == ")" else "<"
+                if stack and stack[-1] == opener:
+                    out.append(decoded)
+                    stack.pop()
+                else:
+                    out.append(piece)
+            index += 3
+            continue
+        char = candidate[index]
+        if char in "(<":
+            stack.append(char)
+        elif char in ")>" and stack and _PAIRED_OPENERS[char] == stack[-1]:
+            stack.pop()
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
 def _brackets_balanced(value: str) -> bool:
     stack: list[str] = []
     openers = {opener for pair in _BRACKET_PAIRS for opener in pair[:1]}
@@ -189,6 +221,7 @@ def normalize_doi(value: str) -> str | None:
             break
         candidate = stripped
     candidate = candidate.split("#", 1)[0].split("?", 1)[0]
+    candidate = _decode_balanced_bracket_escapes(candidate)
     candidate = _strip_trailing_punctuation(candidate)
     candidate = candidate.rstrip("/")
     candidate = _strip_trailing_punctuation(candidate)
