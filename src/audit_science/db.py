@@ -313,6 +313,13 @@ def _chmod_db_files(path: Path) -> None:
         _chmod_private(Path(f"{path}{suffix}"))
 
 
+def _sidecar_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
 @contextmanager
 def _create_lock(path: Path) -> Iterator[None]:
     _ensure_parent_dir(path)
@@ -695,6 +702,10 @@ def _open_db(path: Path, *, create: bool) -> sqlite3.Connection | None:
         if file_stat.st_size == 0:
             return None
         resolved_path = path.resolve()
+        if _sidecar_size(Path(f"{resolved_path}-journal")) > 0:
+            raise IndexAccessError(
+                f"Cannot read index database {path} with hot rollback journal in read-only mode"
+            )
         try:
             conn = _connect_readonly(resolved_path, immutable=False)
             try:
@@ -704,13 +715,11 @@ def _open_db(path: Path, *, create: bool) -> sqlite3.Connection | None:
                 raise
         except sqlite3.OperationalError:
             wal_path = Path(f"{resolved_path}-wal")
-            try:
-                wal_size = wal_path.stat().st_size
-            except FileNotFoundError:
-                wal_size = 0
-            if wal_size > 0:
+            journal_path = Path(f"{resolved_path}-journal")
+            if _sidecar_size(wal_path) > 0 or _sidecar_size(journal_path) > 0:
                 raise IndexAccessError(
-                    f"Cannot read index database {path} with uncheckpointed WAL in read-only mode"
+                    f"Cannot read index database {path} with uncheckpointed WAL or hot journal "
+                    "in read-only mode"
                 ) from None
             try:
                 conn = _connect_readonly(resolved_path, immutable=True)

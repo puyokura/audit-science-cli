@@ -578,6 +578,38 @@ def test_readonly_directory_with_uncheckpointed_wal_raises_index_access_error(
     sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
     reason="POSIX permissions",
 )
+def test_readonly_database_with_hot_journal_raises_index_access_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "index.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute("PRAGMA journal_mode = DELETE")
+    conn.close()
+    journal_path = Path(f"{db_path}-journal")
+    journal_path.write_bytes(b"hot journal bytes")
+    os.chmod(db_path, 0o444)
+    os.chmod(journal_path, 0o444)
+    os.chmod(tmp_path, 0o555)
+    try:
+        with pytest.raises(db.IndexAccessError):
+            db.open_db(db_path, create=False)
+        monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+        assert cli.main(["status"]) == 1
+        payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+        assert payload["error"] == "index_access_error"
+    finally:
+        os.chmod(tmp_path, 0o755)
+        os.chmod(db_path, 0o644)
+        os.chmod(journal_path, 0o644)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX permissions",
+)
 def test_zero_byte_readonly_database_returns_index_access_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1440,6 +1472,51 @@ def test_sync_state_coverage_snapshot_count_contradictions_rejected(
     assert rebuilt is not None
     rebuilt.close()
     assert Path(f"{db_path}.bak").exists()
+
+
+def test_coverage_corrupted_garbage_rejected_and_rebuilt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "bad-coverage.db"
+    conn = db.open_db(db_path)
+    assert conn is not None
+    conn.execute(
+        "UPDATE sync_state SET coverage = 'corrupted_garbage', "
+        "snapshot_as_of = '2026-01-02T03:04:05+00:00' WHERE singleton = 1"
+    )
+    conn.close()
+    before = db_path.read_bytes()
+    backup_path = Path(f"{db_path}.bak")
+
+    with pytest.raises(db.IndexSchemaError):
+        db.open_db(db_path, create=False)
+    assert db_path.read_bytes() == before
+    assert not backup_path.exists()
+
+    monkeypatch.setenv("AUDIT_SCIENCE_DB_PATH", str(db_path))
+    assert cli.main(["status"]) == 1
+    payload: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "invalid_index"
+    assert db_path.read_bytes() == before
+    assert not backup_path.exists()
+
+    rebuilt = db.open_db(db_path, create=True)
+    assert rebuilt is not None
+    try:
+        state = db.get_sync_state(rebuilt)
+        assert state.coverage == "not_synced"
+        assert state.snapshot_as_of is None
+    finally:
+        rebuilt.close()
+    assert backup_path.exists()
+    bak_conn = sqlite3.connect(str(backup_path))
+    try:
+        row = bak_conn.execute("SELECT coverage FROM sync_state WHERE singleton = 1").fetchone()
+        assert row is not None and row[0] == "corrupted_garbage"
+    finally:
+        bak_conn.close()
 
 
 @pytest.mark.parametrize(
