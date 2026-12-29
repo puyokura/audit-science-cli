@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
+import sys
 from datetime import datetime
 from typing import Any
 
 from . import config, db
 from .rate_limit import RateLimitedError
-from .rpc import RpcClient, RpcHttpError, RpcNetworkError
+from .rpc import RpcClient, RpcHttpError, RpcNetworkError, SchemaChangedError
+
+MAX_DETAIL_DEPTH = 32
+MAX_DETAIL_COLLECTION_ITEMS = 1000
+MAX_DETAIL_SERIALIZED_CHARS = 100_000
 
 _FIXED_METADATA_KEYS = frozenset(
     {
@@ -37,30 +43,113 @@ def _truncate(value: str | None, max_chars: int) -> tuple[str | None, bool]:
     return value, False
 
 
-def _truncate_strings(
+def _mark_truncated(truncated_fields: list[str], path: str) -> None:
+    if path not in truncated_fields:
+        truncated_fields.append(path)
+
+
+def _sanitize_value(
     value: Any,
     max_chars: int,
     path: str,
     truncated_fields: list[str],
+    *,
+    depth: int = 0,
+    item_limit: int = MAX_DETAIL_COLLECTION_ITEMS,
 ) -> Any:
     if isinstance(value, str):
         if len(value) > max_chars:
-            truncated_fields.append(path)
+            _mark_truncated(truncated_fields, path)
             return value[:max_chars]
         return value
+    if depth >= MAX_DETAIL_DEPTH:
+        _mark_truncated(truncated_fields, path)
+        return "[truncated]"
     if isinstance(value, dict):
         result: dict[str, Any] = {}
-        for key, item in value.items():
+        for index, (key, item) in enumerate(value.items()):
+            if index >= item_limit:
+                _mark_truncated(truncated_fields, path)
+                break
             key_text = str(key)
             child_path = f"{path}.{key_text}" if path else key_text
-            result[key_text] = _truncate_strings(item, max_chars, child_path, truncated_fields)
+            result[key_text] = _sanitize_value(
+                item,
+                max_chars,
+                child_path,
+                truncated_fields,
+                depth=depth + 1,
+                item_limit=item_limit,
+            )
         return result
     if isinstance(value, list):
-        return [
-            _truncate_strings(item, max_chars, f"{path}[{index}]", truncated_fields)
-            for index, item in enumerate(value)
-        ]
+        items: list[Any] = []
+        for index, item in enumerate(value):
+            if index >= item_limit:
+                _mark_truncated(truncated_fields, path)
+                break
+            items.append(
+                _sanitize_value(
+                    item,
+                    max_chars,
+                    f"{path}[{index}]",
+                    truncated_fields,
+                    depth=depth + 1,
+                    item_limit=item_limit,
+                )
+            )
+        return items
     return value
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant: {value}")
+
+
+def _valid_utf8(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _validate_json_value(value: Any) -> bool:
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                return False
+        elif isinstance(current, str):
+            if not _valid_utf8(current):
+                return False
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if not isinstance(key, str) or not _valid_utf8(key):
+                    return False
+                stack.append(item)
+        elif isinstance(current, list):
+            stack.extend(current)
+    return True
+
+
+def _loads_strict(text: str) -> Any:
+    try:
+        try:
+            parsed = json.loads(text, parse_constant=_reject_json_constant)
+        except RecursionError:
+            old_limit = sys.getrecursionlimit()
+            try:
+                sys.setrecursionlimit(max(old_limit, 10_000))
+                parsed = json.loads(text, parse_constant=_reject_json_constant)
+            finally:
+                sys.setrecursionlimit(old_limit)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    if not _validate_json_value(parsed):
+        return None
+    return parsed
 
 
 def _evidence_to_text(value: Any) -> str | None:
@@ -143,9 +232,11 @@ def _build_payload(
         "truncated",
         "truncated_fields",
     }
+    unknown_keys: list[str] = []
     for key, value in raw_data.items():
         if key not in reserved_keys:
             payload[key] = value
+            unknown_keys.append(key)
 
     truncated_fields: list[str] = []
     excluded_keys = _FIXED_METADATA_KEYS | {
@@ -153,10 +244,17 @@ def _build_payload(
         "verification_output",
         "evidence_json",
     }
+    item_limit = min(MAX_DETAIL_COLLECTION_ITEMS, max(10, max_chars))
     for key in list(payload):
         if key in excluded_keys:
             continue
-        payload[key] = _truncate_strings(payload[key], max_chars, key, truncated_fields)
+        payload[key] = _sanitize_value(
+            payload[key],
+            max_chars,
+            key,
+            truncated_fields,
+            item_limit=item_limit,
+        )
 
     truncated = bool(truncated_fields)
     if include_script:
@@ -176,20 +274,26 @@ def _build_payload(
         if evidence_truncated:
             truncated = True
             truncated_fields.append("evidence_json")
+
+    def _serialized_size() -> int:
+        return len(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+
+    if _serialized_size() > MAX_DETAIL_SERIALIZED_CHARS:
+        for key in reversed(unknown_keys):
+            payload.pop(key, None)
+            _mark_truncated(truncated_fields, key)
+        truncated = True
+        for key in ("sibling_findings", "linked_papers", "reviews", "paper", "finding"):
+            if _serialized_size() <= MAX_DETAIL_SERIALIZED_CHARS:
+                break
+            if key in payload:
+                payload[key] = {"truncated": True}
+                _mark_truncated(truncated_fields, key)
+                truncated = True
     payload["truncated"] = truncated
     if truncated_fields:
         payload["truncated_fields"] = truncated_fields
     return payload
-
-
-def _reviews_from_json(reviews_json: str | None) -> list[Any]:
-    if not reviews_json:
-        return []
-    try:
-        parsed = json.loads(reviews_json)
-    except json.JSONDecodeError:
-        return []
-    return parsed if isinstance(parsed, list) else []
 
 
 def _build_from_cache(
@@ -205,17 +309,22 @@ def _build_from_cache(
     raw_json = cache_row[5]
     if not isinstance(raw_json, str):
         return None
-    try:
-        raw_data = json.loads(raw_json)
-    except json.JSONDecodeError:
-        return None
+    raw_data = _loads_strict(raw_json)
     if not isinstance(raw_data, dict):
         return None
-    evidence_text = cache_row[0] if isinstance(cache_row[0], str) else None
-    script_text = cache_row[1] if isinstance(cache_row[1], str) else None
-    output_text = cache_row[2] if isinstance(cache_row[2], str) else None
-    sha_text = cache_row[3] if isinstance(cache_row[3], str) else None
-    reviews = _reviews_from_json(cache_row[4] if isinstance(cache_row[4], str) else None)
+    stored_strings: list[str | None] = []
+    for index in (0, 1, 2, 3, 4):
+        value = cache_row[index]
+        if value is not None and (not isinstance(value, str) or not _valid_utf8(value)):
+            return None
+        stored_strings.append(value if isinstance(value, str) else None)
+    evidence_text, script_text, output_text, sha_text, reviews_json = stored_strings
+    reviews: list[Any] = []
+    if reviews_json is not None:
+        parsed_reviews = _loads_strict(reviews_json)
+        if not isinstance(parsed_reviews, list):
+            return None
+        reviews = parsed_reviews
     return _build_payload(
         raw_data,
         finding_id=finding_id,
@@ -279,7 +388,7 @@ def get_finding_detail(
         try:
             fetched_dt = config.parse_utc_iso(cache_row[6])
             age_seconds = (current_time - fetched_dt).total_seconds()
-            within_ttl = age_seconds <= config.DETAIL_TTL_HOURS * 3600.0
+            within_ttl = 0.0 <= age_seconds <= config.DETAIL_TTL_HOURS * 3600.0
             after_sync = True
             state = db.get_sync_state(conn)
             if state.last_sync_finished_at is not None:
@@ -325,10 +434,15 @@ def get_finding_detail(
                 return cached
         raise
 
+    if not _validate_json_value(data):
+        raise SchemaChangedError(
+            "findings.get response contains non-finite numbers or invalid text"
+        )
     evidence_text, script_text, output_text, sha_text, reviews, raw_json = _extract_detail_fields(
         data
     )
-    fetched_at = config.iso_from_datetime(current_time)
+    fetched_time = now if now is not None else config.utc_now()
+    fetched_at = config.iso_from_datetime(fetched_time)
     conn.execute(
         """
         INSERT INTO finding_details (

@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from audit_science import cli, config, db
+from audit_science.details import get_finding_detail
 
 
 def _run_get(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict[str, Any], str]:
@@ -471,3 +472,162 @@ def test_get_same_second_microsecond_sync_invalidates_cache(
     exit_code, payload, _ = _run_get(capsys, "9113")
     assert exit_code == 0
     assert payload["source"] == "local_cache"
+
+
+def test_get_ignores_future_fetched_at_cache(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", str(audit_server.base_url))
+    _add_get_route(audit_server, fixture_json)
+    exit_code, payload, _ = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert payload["source"] == "upstream"
+
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "UPDATE finding_details SET fetched_at = '2099-01-01T00:00:00.000000Z' "
+            "WHERE finding_id = 9113"
+        )
+    finally:
+        conn.close()
+
+    audit_server.clear_routes()
+    _add_get_route(audit_server, fixture_json)
+    exit_code, payload, _ = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert payload["source"] == "upstream"
+    assert len(audit_server.requests) == 1
+
+
+def test_get_records_fetched_at_after_http_fetch(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = datetime(2026, 12, 29, 0, 0, 0, tzinfo=UTC)
+    times = [base, base + timedelta(seconds=5)]
+    monkeypatch.setattr(config, "utc_now", lambda: times.pop(0))
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        from audit_science.rpc import RpcClient
+
+        client = RpcClient(conn, base_url="http://127.0.0.1:1")
+        data = fixture_json("finding_get_9113.json")
+        monkeypatch.setattr(client, "get_finding", lambda finding_id: data)
+        payload = get_finding_detail(conn, 9113, client=client)
+        assert payload["source"] == "upstream"
+        assert payload["fetched_at"] == "2026-12-29T00:00:05.000000Z"
+        row = conn.execute(
+            "SELECT fetched_at FROM finding_details WHERE finding_id = 9113"
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "2026-12-29T00:00:05.000000Z"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "raw_json",
+    [
+        '{"finding":{"id":9113,"title":"x","bad":1e400},"paper":{}}',
+        '{"finding":{"id":9113,"title":"x","bad":Infinity},"paper":{}}',
+        '{"finding":{"id":9113,"title":"x","bad":"\\ud800"},"paper":{}}',
+    ],
+)
+def test_get_cache_with_nonfinite_or_lone_surrogate_is_refetched(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raw_json: str,
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", str(audit_server.base_url))
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "INSERT INTO finding_details "
+            "(finding_id, evidence_json, verification_script, verification_output, "
+            "verification_sha256, reviews_json, raw_json, fetched_at) "
+            "VALUES (9113, NULL, NULL, NULL, NULL, '[]', ?, ?)",
+            (raw_json, config.utc_now_iso()),
+        )
+    finally:
+        conn.close()
+    _add_get_route(audit_server, fixture_json)
+    exit_code, payload, _ = _run_get(capsys, "9113")
+    assert exit_code == 0
+    assert payload["source"] == "upstream"
+    assert payload["finding"]["id"] == 9113
+
+
+def test_get_bounds_unknown_arrays_and_depth(
+    db_env: Path,
+    audit_server: Any,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", str(audit_server.base_url))
+    data = fixture_json("finding_get_9113.json")
+    data["extra_big_array"] = list(range(50_000))
+    deep: list[Any] = []
+    cursor = deep
+    for _ in range(1500):
+        nested: list[Any] = []
+        cursor.append(nested)
+        cursor = nested
+    data["extra_deep"] = deep
+    audit_server.add_route("/rpc/findings.get", data)
+    exit_code, payload, _ = _run_get(capsys, "9113", "--max-chars", "50")
+    assert exit_code == 0
+    assert payload["truncated"] is True
+    assert len(payload["extra_big_array"]) <= 50
+    serialized = json.dumps(payload, ensure_ascii=False)
+    assert len(serialized) < 100_000
+    assert "extra_big_array" in payload["truncated_fields"]
+
+
+def test_get_bounds_deep_nested_cache_data(
+    db_env: Path,
+    fixture_json: Callable[[str], Any],
+    fast_config: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    deep = "[" * 1500 + "]" * 1500
+    raw_json = (
+        '{"finding":{"id":9113,"title":"cached","deep":'
+        + deep
+        + '},"paper":{},"extra_deep":'
+        + deep
+        + "}"
+    )
+    conn = db.open_db(db_env)
+    assert conn is not None
+    try:
+        conn.execute(
+            "INSERT INTO finding_details "
+            "(finding_id, evidence_json, verification_script, verification_output, "
+            "verification_sha256, reviews_json, raw_json, fetched_at) "
+            "VALUES (9113, NULL, NULL, NULL, NULL, '[]', ?, ?)",
+            (raw_json, config.utc_now_iso()),
+        )
+    finally:
+        conn.close()
+    exit_code, payload, _ = _run_get(capsys, "9113", "--max-chars", "50")
+    assert exit_code == 0
+    assert payload["source"] == "local_cache"
+    assert payload["truncated"] is True
+    assert len(json.dumps(payload, ensure_ascii=False)) < 100_000
