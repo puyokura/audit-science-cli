@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import suppress
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -22,6 +23,7 @@ from .rate_limit import RateLimitedError, http_request_lock, record_circuit_open
 
 _SQLITE_INT_MIN = -(2**63)
 _SQLITE_INT_MAX = 2**63 - 1
+_BODY_CHUNK_BYTES = 65536
 
 
 class RpcError(Exception):
@@ -92,17 +94,17 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _validate_base_url(value: str) -> str:
+    if not value.isascii():
+        raise InvalidBaseUrlError("Invalid base_url: non-ASCII characters are not allowed")
     if any(char.isspace() or ord(char) <= 0x20 or 0x7F <= ord(char) <= 0x9F for char in value):
-        raise InvalidBaseUrlError(
-            f"Invalid base_url (contains whitespace or control characters): {value!r}"
-        )
+        raise InvalidBaseUrlError("Invalid base_url: contains whitespace or control characters")
     cleaned = value.rstrip("/")
     try:
         parts = urllib.parse.urlsplit(cleaned)
         port = parts.port
         hostname = parts.hostname
     except ValueError as exc:
-        raise InvalidBaseUrlError(f"Invalid base_url: {value!r}") from exc
+        raise InvalidBaseUrlError("Invalid base_url: malformed URL") from exc
     if (
         parts.scheme.lower() not in ("http", "https")
         or not parts.netloc
@@ -114,9 +116,47 @@ def _validate_base_url(value: str) -> str:
         or parts.password is not None
     ):
         raise InvalidBaseUrlError(
-            f"Invalid base_url (expected http/https URL with host): {value!r}"
+            "Invalid base_url: expected http/https URL with a host, "
+            "and without credentials, query, or fragment"
         )
     return cleaned
+
+
+def _set_response_socket_timeout(response: Any, timeout: float) -> None:
+    current = response
+    for _ in range(6):
+        if current is None:
+            return
+        raw = getattr(current, "raw", None)
+        sock = getattr(raw, "_sock", None) if raw is not None else None
+        if sock is not None:
+            with suppress(OSError):
+                sock.settimeout(timeout)
+            return
+        current = getattr(current, "fp", None)
+
+
+def _read_body_with_deadline(response: Any, deadline: float, max_bytes: int) -> bytes:
+    """Read up to max_bytes (+1 probe byte) without letting a drip extend past deadline."""
+    read1 = getattr(response, "read1", None)
+    read_chunk = read1 if callable(read1) else response.read
+    limit = max_bytes + 1
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise RpcNetworkError("Upstream response exceeded the total timeout")
+        _set_response_socket_timeout(response, max(remaining, 0.001))
+        try:
+            chunk: bytes = read_chunk(min(_BODY_CHUNK_BYTES, limit - total))
+        except (TimeoutError, urllib.error.URLError) as exc:
+            raise RpcNetworkError("Upstream response timed out") from exc
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks)
 
 
 def parse_retry_after(value: str | None) -> float:
@@ -190,6 +230,13 @@ def _optional_str_or_none(value: Any) -> str | None:
     return _ensure_utf8(value, "optional string") if isinstance(value, str) else None
 
 
+def _bounded_optional_str(value: Any, field: str, default: str = "") -> str:
+    text = _optional_str(value, default)
+    if len(text) > config.MAX_TEXT_FIELD_CHARS:
+        raise SchemaChangedError(f"{field} exceeds maximum text length")
+    return text
+
+
 def _optional_int(value: Any, field: str = "optional integer") -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
@@ -218,9 +265,50 @@ def _optional_created_at(value: Any) -> str | None:
     _ensure_utf8(value, "items[].created_at")
     try:
         parsed = config.parse_utc_iso(value)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise SchemaChangedError("items[].created_at is not a valid ISO-8601 timestamp") from exc
+    if parsed > config.utc_now():
+        raise SchemaChangedError("items[].created_at must not be in the future")
     return config.iso_from_datetime(parsed)
+
+
+def _optional_bounded_int(
+    value: Any,
+    field: str,
+    *,
+    min_value: int,
+    max_value: int | None = None,
+) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SchemaChangedError(f"{field} must be an integer or null")
+    _ensure_sqlite_int(value, field)
+    if value < min_value or (max_value is not None and value > max_value):
+        raise SchemaChangedError(f"{field} is outside the allowed range")
+    return value
+
+
+def _optional_pubpeer_url(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise SchemaChangedError("items[].pubpeer_url must be a string or null")
+    _ensure_utf8(value, "items[].pubpeer_url")
+    if len(value) > config.MAX_TEXT_FIELD_CHARS:
+        raise SchemaChangedError("items[].pubpeer_url exceeds maximum text length")
+    if not value:
+        return None
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise SchemaChangedError("items[].pubpeer_url contains whitespace or control characters")
+    try:
+        parts = urllib.parse.urlsplit(value)
+        _ = parts.port
+    except ValueError as exc:
+        raise SchemaChangedError("items[].pubpeer_url is not a valid URL") from exc
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc or not parts.hostname:
+        raise SchemaChangedError("items[].pubpeer_url must be an http/https URL")
+    return value
 
 
 def _optional_bool(value: Any, default: bool = False) -> bool:
@@ -251,8 +339,12 @@ def parse_finding_item(item: Any) -> FindingRecord:
         paper_doi = item.get("doi_normalized")
     if isinstance(paper_id, str):
         _ensure_utf8(paper_id, "items[].paper_id")
+        if len(paper_id) > config.MAX_TEXT_FIELD_CHARS:
+            raise SchemaChangedError("items[].paper_id exceeds maximum text length")
     if isinstance(paper_doi, str):
         _ensure_utf8(paper_doi, "items[].paper_doi")
+        if len(paper_doi) > config.MAX_TEXT_FIELD_CHARS:
+            raise SchemaChangedError("items[].paper_doi exceeds maximum text length")
     pmcid = normalize_pmcid(paper_id) if isinstance(paper_id, str) else None
     doi_normalized = normalize_doi(paper_doi) if isinstance(paper_doi, str) else None
     if pmcid is None and doi_normalized is None:
@@ -261,15 +353,26 @@ def parse_finding_item(item: Any) -> FindingRecord:
         )
     paper_key = pmcid if pmcid is not None else f"doi:{doi_normalized}"
 
-    severity = _optional_str(item.get("effective_severity"))
+    severity = _bounded_optional_str(item.get("effective_severity"), "items[].effective_severity")
     if not severity:
-        severity = _optional_str(item.get("severity"))
-    journal = _optional_str(item.get("journal_canonical"))
+        severity = _bounded_optional_str(item.get("severity"), "items[].severity")
+    if severity and severity not in config.VALID_SEVERITIES:
+        raise SchemaChangedError("items[].severity is not a recognized severity")
+    journal = _bounded_optional_str(item.get("journal_canonical"), "items[].journal_canonical")
     if not journal:
-        journal = _optional_str(item.get("journal"))
-    field = _optional_str(item.get("field_canonical"))
+        journal = _bounded_optional_str(item.get("journal"), "items[].journal")
+    field = _bounded_optional_str(item.get("field_canonical"), "items[].field_canonical")
     if not field:
-        field = _optional_str(item.get("field"))
+        field = _bounded_optional_str(item.get("field"), "items[].field")
+
+    summary = _bounded_optional_str(item.get("summary"), "items[].summary")
+    issue_type = _bounded_optional_str(item.get("issue_type"), "items[].issue_type")
+    for label, text in (
+        ("items[].title", title),
+        ("items[].paper_title", paper_title),
+    ):
+        if len(text) > config.MAX_TEXT_FIELD_CHARS:
+            raise SchemaChangedError(f"{label} exceeds maximum text length")
 
     return FindingRecord(
         id=finding_id,
@@ -278,22 +381,24 @@ def parse_finding_item(item: Any) -> FindingRecord:
         doi_normalized=doi_normalized,
         paper_title=paper_title,
         finding_title=title,
-        summary=_optional_str(item.get("summary")),
-        issue_type=_optional_str(item.get("issue_type")),
+        summary=summary,
+        issue_type=issue_type,
         severity=severity,
-        conclusion_impact=_optional_str(item.get("conclusion_impact")),
-        impact_grade=_optional_str(item.get("impact_grade")),
+        conclusion_impact=_bounded_optional_str(
+            item.get("conclusion_impact"), "items[].conclusion_impact"
+        ),
+        impact_grade=_bounded_optional_str(item.get("impact_grade"), "items[].impact_grade"),
         impact_score=_optional_float(item.get("impact_score")),
         finding_url=f"{config.FINDING_URL_BASE}{finding_id}",
         created_at=_optional_created_at(item.get("created_at")),
         journal=journal,
         field=field,
-        year=_optional_int(item.get("year"), "items[].year"),
-        citations=_optional_int(item.get("citations"), "items[].citations"),
+        year=_optional_bounded_int(item.get("year"), "items[].year", min_value=1, max_value=9999),
+        citations=_optional_bounded_int(item.get("citations"), "items[].citations", min_value=0),
         has_correction=_optional_bool(item.get("has_correction")),
         has_expression_of_concern=_optional_bool(item.get("has_expression_of_concern")),
         is_retracted=_optional_bool(item.get("is_retracted")),
-        pubpeer_url=_optional_str_or_none(item.get("pubpeer_url")),
+        pubpeer_url=_optional_pubpeer_url(item.get("pubpeer_url")),
     )
 
 
@@ -353,18 +458,22 @@ class RpcClient:
                         },
                         method="GET",
                     )
+                    deadline = time.monotonic() + config.HTTP_TIMEOUT_SEC
                     try:
-                        with self._opener.open(request, timeout=config.HTTP_TIMEOUT_SEC) as resp:
+                        open_timeout = max(deadline - time.monotonic(), 0.001)
+                        with self._opener.open(request, timeout=open_timeout) as resp:
                             content_length_header = resp.headers.get("Content-Length")
-                            raw_body = resp.read(config.MAX_RESPONSE_BYTES + 1)
+                            raw_body = _read_body_with_deadline(
+                                resp, deadline, config.MAX_RESPONSE_BYTES
+                            )
                     except urllib.error.HTTPError as exc:
                         http_exc = exc
                         status = int(exc.code)
                         retry_after_header = exc.headers.get("Retry-After") if exc.headers else None
                         try:
-                            error_body = exc.read(config.MAX_RESPONSE_BYTES + 1).decode(
-                                "utf-8", errors="replace"
-                            )
+                            error_body = _read_body_with_deadline(
+                                exc, deadline, config.MAX_RESPONSE_BYTES
+                            ).decode("utf-8", errors="replace")
                         except (OSError, http.client.HTTPException, ValueError):
                             error_body = ""
                         finally:
@@ -471,6 +580,26 @@ class RpcClient:
             raise SchemaChangedError("findings.list page_size must be at least 1")
         if page_value != page:
             raise SchemaChangedError(f"findings.list returned page {page_value}, expected {page}")
+        if page_size_value != page_size:
+            raise SchemaChangedError(
+                f"findings.list returned page_size {page_size_value}, expected {page_size}"
+            )
+        if len(items_raw) > page_size_value:
+            raise SchemaChangedError("findings.list returned more items than page_size")
+        if len(items_raw) > total:
+            raise SchemaChangedError("findings.list returned more items than total")
+        if total == 0:
+            if total_pages not in (0, 1):
+                raise SchemaChangedError(
+                    "findings.list returned total_pages greater than 1 for an empty result"
+                )
+        else:
+            expected_total_pages = (total + page_size_value - 1) // page_size_value
+            if total_pages != expected_total_pages:
+                raise SchemaChangedError(
+                    f"findings.list returned total_pages {total_pages}, "
+                    f"expected {expected_total_pages}"
+                )
         items = [parse_finding_item(item) for item in items_raw]
         return FindingsPage(
             items=items,

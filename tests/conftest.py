@@ -148,7 +148,6 @@ def synced_index(
     monkeypatch.setenv("AUDIT_SCIENCE_BASE_URL", audit_server.base_url)
     audit_server.add_route("/rpc/stats.overview", fixture_json("stats_overview.json"))
     audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page1.json"))
-    audit_server.add_route("/rpc/findings.list", fixture_json("findings_list_page2.json"))
     conn = db.open_db(db_env)
     assert conn is not None
     try:
@@ -166,8 +165,7 @@ def tombstoned_index(
     fixture_json: Callable[[str], Any],
 ) -> Path:
     page1 = fixture_json("findings_list_page1.json")
-    page2 = fixture_json("findings_list_page2.json")
-    kept = page1["items"] + [item for item in page2["items"] if item["id"] == 9116]
+    kept = [item for item in page1["items"] if item["id"] != 9115]
     page = {
         "items": kept,
         "total": 3,
